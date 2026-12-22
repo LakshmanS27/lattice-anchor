@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lattice-anchor: permissions for coding agents that can only shrink</title>
+<meta name="description" content="A local broker between Claude Code and its tools. You set the limits once, and every subagent gets the same or less. Open source, early, and looking for people to test it.">
+<meta name="theme-color" content="#ffcf1f">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Permissions for coding agents that can only shrink">
+<meta property="og:description" content="A local broker between Claude Code and its tools. You set the limits once, and every subagent gets the same or less.">
+<meta property="og:url" content="https://lakshmans27.github.io/lattice-anchor/">
+<link rel="canonical" href="https://lakshmans27.github.io/lattice-anchor/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/familjen.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="main.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<svg width="0" height="0" class="defs" aria-hidden="true" focusable="false">
+  <symbol id="disc" viewBox="-50 -50 100 100">
+    <circle class="ground" r="46"/>
+    <path class="s" d="M0 0V-46A46 46 0 0 1 39.84 23Z"/>
+    <path class="d" d="M0 0 39.84 23A46 46 0 0 1-39.84 23Z"/>
+    <path class="o" d="M0 0-39.84 23A46 46 0 0 1 0-46Z"/>
+    <circle class="ring" r="46"/>
+  </symbol>
+</svg>
+
+<header class="top wrap">
+  <a class="name" href="#main">lattice-anchor</a>
+  <nav aria-label="Main">
+    <a class="wide" href="#rule">How it works</a>
+    <a class="wide" href="#code">Code</a>
+    <a href="#install">Install</a>
+    <a class="wide" href="#limits">Limits</a>
+    <a href="https://github.com/LakshmanS27/lattice-anchor">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+<section class="hero wrap" aria-labelledby="title">
+  <div class="pitch">
+    <h1 id="title">Permissions for coding agents that can only shrink</h1>
+    <p class="lede">lattice-anchor sits between Claude Code and its tools. You set the limits once. Every subagent gets the same or less.</p>
+    <div class="actions">
+      <a class="button" href="#install">Install it</a>
+      <a class="text" href="https://github.com/LakshmanS27/lattice-anchor">Open it on GitHub</a>
+      <a class="text" href="https://github.com/LakshmanS27/lattice-anchor/blob/main/docs/threat-model.md">Read the threat model</a>
+    </div>
+          <p class="status">Early version 0.1, for Linux and WSL.</p>
+  </div>
+
+  <div class="lattice" role="group" aria-label="Every set of permissions, largest at the top. Choose one to see what its subagents can hold.">
+    <svg class="lines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+      <line data-e="sdo-sd" x1="66" y1="15" x2="16" y2="56"/><line data-e="sdo-so" x1="66" y1="15" x2="50" y2="56"/><line data-e="sdo-do" x1="66" y1="15" x2="84" y2="56"/>
+      <line data-e="sd-s" x1="16" y1="56" x2="16" y2="79"/><line data-e="sd-d" x1="16" y1="56" x2="50" y2="79"/>
+      <line data-e="so-s" x1="50" y1="56" x2="16" y2="79"/><line data-e="so-o" x1="50" y1="56" x2="84" y2="79"/>
+      <line data-e="do-d" x1="84" y1="56" x2="50" y2="79"/><line data-e="do-o" x1="84" y1="56" x2="84" y2="79"/>
+      <line data-e="s-0" x1="16" y1="79" x2="50" y2="97"/><line data-e="d-0" x1="50" y1="79" x2="50" y2="97"/><line data-e="o-0" x1="84" y1="79" x2="50" y2="97"/>
+    </svg>
+    <button type="button" class="node n-sdo" data-set="sdo" aria-pressed="true"><svg class="disc has-s has-d has-o" aria-hidden="true"><use href="#disc"/></svg><span>src, docs and orders</span></button>
+    <button type="button" class="node n-sd" data-set="sd" aria-pressed="false"><svg class="disc has-s has-d" aria-hidden="true"><use href="#disc"/></svg><span>src and docs</span></button>
+    <button type="button" class="node n-so" data-set="so" aria-pressed="false"><svg class="disc has-s has-o" aria-hidden="true"><use href="#disc"/></svg><span>src and orders</span></button>
+    <button type="button" class="node n-do" data-set="do" aria-pressed="false"><svg class="disc has-d has-o" aria-hidden="true"><use href="#disc"/></svg><span>docs and orders</span></button>
+    <button type="button" class="node n-s" data-set="s" aria-pressed="false"><svg class="disc has-s" aria-hidden="true"><use href="#disc"/></svg><span>src</span></button>
+    <button type="button" class="node n-d" data-set="d" aria-pressed="false"><svg class="disc has-d" aria-hidden="true"><use href="#disc"/></svg><span>docs</span></button>
+    <button type="button" class="node n-o" data-set="o" aria-pressed="false"><svg class="disc has-o" aria-hidden="true"><use href="#disc"/></svg><span>orders</span></button>
+    <button type="button" class="node n-0" data-set="" aria-pressed="false"><svg class="disc" aria-hidden="true"><use href="#disc"/></svg><span>nothing</span></button>
+    <div class="readout" aria-live="polite">
+      <p class="who">Your session holds the most</p>
+      <p class="can">Its subagents can hold any set joined below it. No line leads up.</p>
+      <p class="hint">Choose any disc to start from there.</p>
+    </div>
+  </div>
+</section>
+
+<section class="rule wrap" id="rule" aria-labelledby="rule-title">
+  <div class="intro">
+    <h2 id="rule-title">A subagent gets only what all three allow</h2>
+    <p>The agent that starts it, the policy for its type, and the request itself. The program checks this, so the agent doesn’t have to remember it.</p>
+  </div>
+  <div class="meet">
+    <div class="operand">
+      <svg class="disc has-s has-d has-o" id="parent-disc" aria-hidden="true"><use href="#disc"/></svg>
+      <h3>The parent holds</h3>
+      <p id="parent-text">src, docs and orders</p>
+      <a href="#title" class="small">Change it in the diagram above</a>
+    </div>
+    <fieldset class="operand">
+      <svg class="disc has-s has-d" id="type-disc" aria-hidden="true"><use href="#disc"/></svg>
+      <legend>Its type allows</legend>
+      <label><input type="radio" name="type" value="sd" checked> <span><code>writer</code>: src and docs</span></label>
+      <label><input type="radio" name="type" value="do"> <span><code>analyst</code>: docs and orders</span></label>
+      <label><input type="radio" name="type" value=""> <span>any other type: nothing</span></label>
+    </fieldset>
+    <fieldset class="operand">
+      <svg class="disc has-s has-o" id="ask-disc" aria-hidden="true"><use href="#disc"/></svg>
+      <legend>The request asks for</legend>
+      <label><input type="checkbox" name="ask" value="s" checked> <span>src</span></label>
+      <label><input type="checkbox" name="ask" value="d"> <span>docs</span></label>
+      <label><input type="checkbox" name="ask" value="o" checked> <span>orders</span></label>
+    </fieldset>
+    <svg class="lines join" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><line x1="16.67" y1="0" x2="50" y2="100"/><line x1="50" y1="0" x2="50" y2="100"/><line x1="83.33" y1="0" x2="50" y2="100"/></svg>
+    <output class="result" for="parent-disc type-disc ask-disc">
+      <svg class="disc has-s" id="result-disc" aria-hidden="true"><use href="#disc"/></svg>
+      <span><strong id="result-text">The subagent gets src</strong> <span id="result-why">The request asked for orders too, but the policy for this type leaves it out.</span></span>
+    </output>
+  </div>
+</section>
+
+<section class="life" id="life" aria-labelledby="life-title">
+  <div class="wrap">
+    <h2 id="life-title">Permissions follow the agent’s life</h2>
+    <ol class="chain">
+      <li><svg class="disc has-s has-d has-o" aria-hidden="true"><use href="#disc"/></svg><h3>The session starts</h3><p>It sees only the tools in your policy. Each folder and table gets a random handle, which works for this agent alone.</p></li>
+      <li><svg class="disc has-s has-d" aria-hidden="true"><use href="#disc"/></svg><h3>A subagent starts</h3><p>It gets a smaller set and its own handles. The parent’s handles don’t work for it.</p></li>
+      <li><svg class="disc has-s has-d" aria-hidden="true"><use href="#disc"/></svg><h3>The conversation is compacted</h3><p>That agent’s old handles stop working and it gets new ones. Temporary extras end. Your policy can also remove permissions here for good.</p></li>
+      <li><svg class="disc" aria-hidden="true"><use href="#disc"/></svg><h3>The subagent ends</h3><p>Its permissions end, along with those of everything it started.</p></li>
+    </ol>
+    <div class="asides">
+      <p><strong>If lattice stops or crashes,</strong> Claude Code’s tool calls are blocked.</p>
+      <p><strong>Only you can add.</strong> Run <code>lattice grant --root ./config:read --minutes 15</code> in your own terminal. An agent has no tool that does this.</p>
+    </div>
+  </div>
+</section>
+
+<section class="code" id="code" aria-labelledby="code-title">
+  <div class="wrap">
+    <div class="intro">
+      <h2 id="code-title">Follow one call through the code</h2>
+      <p>About 3,600 lines of TypeScript. An error at any step is a refusal.</p>
+    </div>
+    <div class="path">
+      <ol>
+        <li><h3>A hook reports the call</h3><p>Claude Code says which agent wants which tool, and with what arguments.</p><a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/src/host-claude/hooks.ts">src/host-claude/hooks.ts</a></li>
+        <li><h3>The epoch manager finds what that agent holds now</h3><p>An epoch is one period in an agent’s life, from a start or compaction to the next change.</p><a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/src/epoch/manager.ts">src/epoch/manager.ts</a></li>
+        <li><h3>The scope and a signed token must both agree</h3><p>Two separate checks. The token is a Biscuit, which can be narrowed but not widened.</p><a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/src/scope/ops.ts">src/scope/ops.ts</a> <a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/src/token/biscuit.ts">src/token/biscuit.ts</a></li>
+        <li>
+                <h3>The decision goes into the log</h3>
+                <p>Each record is signed and includes the hash of the one before, so edits show. If it can’t be written, the call is refused.</p>
+                <a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/src/receipts/log.ts">src/receipts/log.ts</a>
+              </li>
+              <li>
+                <h3>The broker lets that exact call through once</h3>
+                <p>It checks everything again when the call arrives, because permissions may have changed. Different arguments are refused.</p>
+                <a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/src/proxy/broker.ts">src/proxy/broker.ts</a>
+              </li>
+            </ol>
+      <figure>
+        <figcaption>How two sets of folders are combined, from <a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/src/scope/ops.ts">ops.ts</a>. A folder survives only if the other side contains it.</figcaption>
+        <pre><code>if (a.kind === "within" &amp;&amp; b.kind === "within") {
+  const dirs = new Set&lt;string&gt;();
+  for (const x of a.dirs)
+    for (const y of b.dirs) {
+      if (isWithin(x, y)) dirs.add(x);
+      else if (isWithin(y, x)) dirs.add(y);
+    }
+  return dirs.size
+    ? { kind: "within", dirs: [...dirs] }
+    : null;
+}</code></pre>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="install wrap" id="install" aria-labelledby="install-title">
+  <div class="intro">
+    <h2 id="install-title">Install it from source</h2>
+    <p>You need Linux or WSL, Node.js 24 or later, and Claude Code 2.1.295 or later. It isn’t on npm yet.</p>
+  </div>
+  <div class="steps">
+    <div>
+      <h3>Build it</h3>
+      <div class="cmd"><pre><code>git clone https://github.com/LakshmanS27/lattice-anchor.git
+cd lattice-anchor
+npm ci &amp;&amp; npm run build &amp;&amp; npm link</code></pre><button type="button" class="copy">Copy</button></div>
+      <h3>Then, in your own project</h3>
+      <div class="cmd"><pre><code>lattice init
+lattice doctor
+lattice run</code></pre><button type="button" class="copy">Copy</button></div>
+      <p><code>init</code> writes a read-only policy. <code>doctor</code> checks your setup and lists what isn’t protected. <code>run</code> starts Claude Code with the policy enforced. Your Claude settings files are never edited.</p>
+    </div>
+    <div>
+      <h3>A policy like the one on this page</h3>
+      <pre class="policy"><code>version: 1
+session:
+  filesystem:
+    roots:
+      src:  { path: ./src, access: read-write }
+      docs: { path: ./docs, access: read }
+  postgres: { tables: [public.orders] }
+agents:
+  writer:  { filesystem: inherit }
+  analyst:
+    filesystem: { roots: [docs] }
+    postgres: inherit
+  "*": none</code></pre>
+      <p>Anything you don’t list is denied, including shell commands and the web. A spelling mistake is an error with a line number.</p>
+    </div>
+  </div>
+</section>
+
+<section class="limits" id="limits" aria-labelledby="limits-title">
+  <div class="wrap">
+    <div class="intro">
+      <h2 id="limits-title">What it does not protect against</h2>
+      <p>This is version 0.1. Know these before you rely on it.</p>
+      <a class="button" href="https://github.com/LakshmanS27/lattice-anchor/blob/main/docs/threat-model.md">Read the threat model</a>
+    </div>
+    <dl>
+      <div><dt>Shell commands, if you turn them on</dt><dd>They can bypass everything here. They are off by default, so the agent also can’t run your tests or git.</dd></div>
+      <div><dt>Other programs running as you</dt><dd>They can read lattice’s keys and change its files.</dd></div>
+      <div><dt>Misuse of something you allowed</dt><dd>An agent that can write to <code>src</code> can write bad code there.</dd></div>
+      <div><dt>Hard links, and files swapped as they are opened</dt><dd>A hard link looks the same as the original file. A swap has to land between the check and the open.</dd></div>
+      <div><dt>A newest log that was cut short or deleted</dt><dd>You can detect this only if you kept a checkpoint somewhere else. The log shows tampering. It can’t prevent it.</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="break wrap" id="contribute" aria-labelledby="break-title">
+  <div class="intro">
+    <h2 id="break-title">Help break it</h2>
+    <p>The most useful contribution is a test that gets past it.</p>
+    <a class="button" href="https://github.com/LakshmanS27/lattice-anchor">Open it on GitHub</a>
+  </div>
+  <div class="two">
+    <div>
+      <h3>What has been tested</h3>
+      <ul>
+        <li>94 unit, contract and attack tests, including path tricks, replayed calls and look-alike file names.</li>
+        <li>25 property tests. The two central rules are each tried on 30,000 random cases.</li>
+        <li>Three live scenarios with the real Claude Code, 20 runs each, all passing. A script played the model’s part.</li>
+      </ul>
+      <div class="cmd"><pre><code>npm test</code></pre><button type="button" class="copy">Copy</button></div>
+    </div>
+    <div>
+      <h3>What still needs doing</h3>
+      <ul>
+        <li>Try it on real work with a real model, and report where it gets in the way.</li>
+        <li>Test the GitHub adapter against live GitHub.</li>
+        <li>Find a safe way to run shell commands.</li>
+        <li>Support native Windows and other agent programs.</li>
+      </ul>
+      <a class="text" href="https://github.com/LakshmanS27/lattice-anchor/issues">See or open an issue</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>lattice-anchor 0.1, Apache-2.0</p>
+    <nav aria-label="Footer">
+      <a href="https://github.com/LakshmanS27/lattice-anchor">GitHub</a>
+      <a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/docs/threat-model.md">Threat model</a>
+      <a href="https://github.com/LakshmanS27/lattice-anchor/blob/main/PLAN.md">Plan</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

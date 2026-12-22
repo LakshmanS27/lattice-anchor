@@ -1,0 +1,214 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-22T09:20:26+00:00",
+  "title": "Design System: lattice-anchor",
+  "extensions": {
+    "colorMeta": {
+      "cover-yellow": {
+        "role": "primary",
+        "displayName": "Cover Yellow",
+        "canonical": "#ffcf1f",
+        "tonalRamp": [
+          "#453808",
+          "#856800",
+          "#c29800",
+          "#fac400",
+          "#ffd333",
+          "#ffe070",
+          "#ffeead",
+          "#fcf8e8"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#2a1038",
+        "tonalRamp": [
+          "#2b1537",
+          "#4d1d67",
+          "#712b97",
+          "#9238c2",
+          "#aa60d2",
+          "#c490df",
+          "#ddc0ed",
+          "#f4edf8"
+        ]
+      },
+      "paper": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#262626",
+          "#424242",
+          "#616161",
+          "#7d7d7d",
+          "#999999",
+          "#b8b8b8",
+          "#d6d6d6",
+          "#f2f2f2"
+        ]
+      },
+      "permission-src": {
+        "role": "tertiary",
+        "displayName": "Permission: src",
+        "canonical": "#f0502d",
+        "tonalRamp": [
+          "#41150c",
+          "#7c1d09",
+          "#b52b0d",
+          "#e93811",
+          "#f16041",
+          "#f5907a",
+          "#fac0b3",
+          "#fbede9"
+        ]
+      },
+      "permission-docs": {
+        "role": "tertiary",
+        "displayName": "Permission: docs",
+        "canonical": "#ffffff",
+        "tonalRamp": [
+          "#262626",
+          "#424242",
+          "#616161",
+          "#7d7d7d",
+          "#999999",
+          "#b8b8b8",
+          "#d6d6d6",
+          "#f2f2f2"
+        ]
+      },
+      "permission-orders": {
+        "role": "tertiary",
+        "displayName": "Permission: orders",
+        "canonical": "#1f8f7a",
+        "tonalRamp": [
+          "#133a33",
+          "#186d5d",
+          "#239f88",
+          "#2dcdaf",
+          "#57dbc2",
+          "#8ae6d4",
+          "#bcf0e7",
+          "#ecf9f6"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "The page headline only."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "One for each section."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Items inside a section."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Running text, up to 66ch."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Commands, paths and policy text."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "ease",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Disc thirds (0.5s) and the lines descending on load (1.3s)."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "phone",
+        "value": "48rem"
+      },
+      {
+        "name": "diagram-beside-text",
+        "value": "64rem"
+      },
+      {
+        "name": "compact-desktop",
+        "value": "84rem"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The main action in a section.",
+      "html": "<a class=\"ds-button\" href=\"#\">Install it</a>",
+      "css": ".ds-button{display:inline-block;padding:.85rem 1.5rem;background:#2a1038;color:#ffcf1f;font:700 1.2rem/1.2 \"Familjen Grotesk\",sans-serif;text-decoration:none;transition:background-color .2s}.ds-button:hover,.ds-button:active{background:#4a2460}.ds-button:focus-visible{outline:3px solid #2a1038;outline-offset:4px}"
+    },
+    {
+      "name": "Text Link",
+      "kind": "button",
+      "description": "Secondary actions.",
+      "html": "<a class=\"ds-link\" href=\"#\">Read the threat model</a>",
+      "css": ".ds-link{color:#2a1038;font:700 1.125rem/1.55 \"Familjen Grotesk\",sans-serif;text-decoration-thickness:2px;text-underline-offset:.22em}.ds-link:hover,.ds-link:active{text-decoration-thickness:4px}.ds-link:focus-visible{outline:3px solid #2a1038;outline-offset:4px}"
+    },
+    {
+      "name": "Permission Disc",
+      "kind": "custom",
+      "description": "A set of permissions. Each always has the same third.",
+      "html": "<svg class=\"ds-disc\" viewBox=\"-50 -50 100 100\" role=\"img\" aria-label=\"src and docs\"><circle r=\"46\" fill=\"#ffcf1f\"/><path fill=\"#f0502d\" d=\"M0 0V-46A46 46 0 0 1 39.84 23Z\"/><path fill=\"#fff\" d=\"M0 0 39.84 23A46 46 0 0 1-39.84 23Z\"/><circle r=\"46\" fill=\"none\"/></svg>",
+      "css": ".ds-disc{width:112px;height:112px;stroke:#2a1038;stroke-width:2.4;stroke-linejoin:round}"
+    },
+    {
+      "name": "Diagram Node",
+      "kind": "custom",
+      "description": "A disc the visitor can choose.",
+      "html": "<button class=\"ds-node\" aria-pressed=\"true\"><svg class=\"ds-disc\" viewBox=\"-50 -50 100 100\" aria-hidden=\"true\"><circle r=\"46\" fill=\"#ffcf1f\"/><path fill=\"#f0502d\" d=\"M0 0V-46A46 46 0 0 1 39.84 23Z\"/><path fill=\"#fff\" d=\"M0 0 39.84 23A46 46 0 0 1-39.84 23Z\"/><circle r=\"46\" fill=\"none\"/></svg><span>src and docs</span></button>",
+      "css": ".ds-disc{width:112px;height:112px;stroke:#2a1038;stroke-width:2.4;stroke-linejoin:round}.ds-node{display:flex;align-items:center;gap:1.4rem;border:0;background:none;color:#2a1038;font:700 1.125rem/1.2 \"Familjen Grotesk\",sans-serif;cursor:pointer}.ds-node[aria-pressed=true] .ds-disc{outline:4px solid #2a1038;outline-offset:5px;border-radius:50%}.ds-node:hover .ds-disc,.ds-node:active .ds-disc{transform:scale(1.06)}.ds-node:focus-visible{outline:3px solid #2a1038;outline-offset:4px}"
+    },
+    {
+      "name": "Command Block",
+      "kind": "custom",
+      "refersTo": "command-block",
+      "description": "Commands to copy.",
+      "html": "<div class=\"ds-cmd\"><code>lattice init</code><button class=\"ds-copy\">Copy</button></div>",
+      "css": ".ds-cmd{display:flex;justify-content:space-between;padding:1.25rem 1.5rem;background:#2a1038;color:#ffcf1f;font:.95rem/1.75 \"JetBrains Mono\",monospace}.ds-copy{border:0;background:none;color:inherit;font:700 1.125rem \"Familjen Grotesk\",sans-serif;text-decoration:underline;cursor:pointer}.ds-copy:hover,.ds-copy:active{text-decoration-thickness:4px}.ds-copy:focus-visible{outline:3px solid #ffcf1f;outline-offset:4px}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Lattice Diagram",
+    "overview": "The page is one order diagram from a boldly covered mathematics textbook. Discs are sets of permissions. Lines lead from more to less. The diagram explains the product, so it is large, exact and usable, and nothing decorative competes with it.",
+    "keyCharacteristics": [
+      "Full-width bands of yellow, white and ink",
+      "Large, plain grotesque type",
+      "Discs in thirds, joined by ruled lines",
+      "Flat: no shadows, gradients or rounded boxes"
+    ],
+    "rules": [
+      {
+        "name": "The Meaning Rule",
+        "body": "Vermilion and green appear only inside discs. They never decorate and never signal success or failure.",
+        "section": "colors"
+      },
+      {
+        "name": "The Downward Rule",
+        "body": "A line always leads from a larger set to a smaller one.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep each permission in the same third of every disc, so colour is never the only cue.",
+      "Do make every diagram match what the software does.",
+      "Do state limits at the same size and weight as claims."
+    ],
+    "donts": [
+      "Don't use vermilion or green outside a disc.",
+      "Don't add shadows, gradients, rounded cards or decorative icons.",
+      "Don't put a small label above a heading."
+    ]
+  }
+}

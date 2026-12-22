@@ -2,6 +2,8 @@
 
 Permissions for coding agents that can only shrink.
 
+**[Website, with a diagram you can try](https://lakshmans27.github.io/lattice-anchor/)**
+
 lattice-anchor runs between Claude Code and its tools. You write down what the session may use. Every subagent gets the same or less, and never more. When the conversation is compacted, old access codes stop working and temporary extras end. Every decision goes into a signed log.
 
 > **Status: 0.1, early.** Tested on Linux (WSL2) with Claude Code 2.1.355. Please read [what it does not protect against](#what-it-does-not-protect-against) before relying on it.

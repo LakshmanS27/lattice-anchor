@@ -21,8 +21,8 @@
   "scripts": {
     "build": "tsc -p .",
     "typecheck": "tsc -p . --noEmit",
-    "lint": "biome check src test",
-    "fix": "biome check --write src test",
+    "lint": "biome check src test site",
+    "fix": "biome check --write src test site",
     "test": "npm run build && vitest run test/unit test/property test/contract test/attack",
     "test:attack": "npm run build && vitest run test/attack",
     "test:live": "npm run build && vitest run test/live",
