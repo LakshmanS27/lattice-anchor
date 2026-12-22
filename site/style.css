@@ -809,12 +809,12 @@ footer nav {
     font-size: 1.2rem;
   }
   .meet {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 0;
   }
   .operand {
     display: grid;
-    grid-template-columns: 6rem 1fr;
+    grid-template-columns: 6rem minmax(0, 1fr);
     column-gap: 1.25rem;
     justify-items: start;
     align-content: start;
@@ -852,7 +852,7 @@ footer nav {
   }
   .result {
     display: grid;
-    grid-template-columns: 6rem 1fr;
+    grid-template-columns: 6rem minmax(0, 1fr);
     column-gap: 1.25rem;
     justify-self: stretch;
     width: auto;
