@@ -1,10 +1,22 @@
 import { alternativesFor, satisfies } from "../scope/ops.js";
 import type { Params, Scope } from "../scope/types.js";
-import { type Adapter, badHandle, granted, handleSchema, type Lookup, refuse, type Resolved, type Resource, type UpstreamTool } from "./types.js";
+import { type Adapter, badHandle, granted, handleSchema, type Lookup, type Resolved, type Resource, refuse, type UpstreamTool } from "./types.js";
 
+/** Runs in a read-only transaction whatever the server is configured to allow. */
+const QUERY_TOOL = "pg_readonly";
 const IDENT = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
 export const TABLE = /^[A-Za-z_][A-Za-z0-9_$]{0,62}\.[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
-const OPS: Record<string, string> = { "=": "=", "!=": "<>", "<": "<", "<=": "<=", ">": ">", ">=": ">=", like: "LIKE", is_null: "IS NULL", is_not_null: "IS NOT NULL" };
+const OPS: Record<string, string> = {
+  "=": "=",
+  "!=": "<>",
+  "<": "<",
+  "<=": "<=",
+  ">": ">",
+  ">=": ">=",
+  like: "LIKE",
+  is_null: "IS NULL",
+  is_not_null: "IS NOT NULL",
+};
 
 export function postgresScope(tables: string[], maxRows: number): Scope {
   if (!tables.length) return { tools: {} };
@@ -17,15 +29,6 @@ const quoteTable = (t: string) =>
     .split(".")
     .map((p) => `"${p}"`)
     .join(".");
-
-/** E'' strings read the same whatever standard_conforming_strings is set to. */
-export function quoteLiteral(v: unknown): string | null {
-  if (v === null) return "NULL";
-  if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
-  if (typeof v === "number") return Number.isFinite(v) ? `(${v})` : null;
-  if (typeof v !== "string" || v.includes("\0")) return null;
-  return `E'${v.replaceAll("\\", "\\\\").replaceAll("'", "''")}'`;
-}
 
 const column = { type: "string", pattern: IDENT.source };
 const TOOLS: UpstreamTool[] = [
@@ -51,7 +54,12 @@ const TOOLS: UpstreamTool[] = [
             additionalProperties: false,
           },
         },
-        order_by: { type: "object", properties: { column, direction: { type: "string", enum: ["asc", "desc"] } }, required: ["column"], additionalProperties: false },
+        order_by: {
+          type: "object",
+          properties: { column, direction: { type: "string", enum: ["asc", "desc"] } },
+          required: ["column"],
+          additionalProperties: false,
+        },
         limit: { type: "integer", minimum: 1 },
       },
       required: ["table"],
@@ -62,12 +70,8 @@ const TOOLS: UpstreamTool[] = [
 
 export class PostgresAdapter implements Adapter {
   readonly server = "postgres";
-  constructor(
-    private readonly queryTool = "execute_sql",
-    private readonly queryParam = "sql",
-  ) {}
-
-  project(_upstream: UpstreamTool[], scope: Scope): UpstreamTool[] {
+  project(upstream: UpstreamTool[], scope: Scope): UpstreamTool[] {
+    if (!upstream.some((t) => t.name === QUERY_TOOL)) return [];
     const allowed = new Set(granted(scope, this.server));
     return TOOLS.filter((t) => allowed.has(t.name));
   }
@@ -84,32 +88,34 @@ export class PostgresAdapter implements Adapter {
     if (table === undefined) return badHandle("table");
     if (!TABLE.test(table)) return refuse("invalid_arguments", "That table name is not supported.");
     const handles = [args.table as string];
-    const done = (call: Record<string, unknown>, sql: string): Resolved => ({
+    const done = (call: Record<string, unknown>, sql: string, params: unknown[]): Resolved => ({
       ok: true,
       call: { tool: `postgres.${tool}`, args: call },
-      upstream: { name: this.queryTool, args: { [this.queryParam]: sql } },
+      upstream: { name: QUERY_TOOL, args: { sql, params } },
       handles,
     });
     if (tool === "describe") {
-      const [schema, name] = table.split(".");
       return done(
         { table },
-        `SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = ${quoteLiteral(schema)} AND table_name = ${quoteLiteral(name)} ORDER BY ordinal_position`,
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
+        table.split("."),
       );
     }
     if (tool !== "select") return refuse("tool_not_granted", "No such tool.");
     const limit = args.limit ?? maxRows(scope, table);
-    const sql = buildSelect(table, args, limit);
-    return typeof sql === "string" ? done({ table, limit }, sql) : sql;
+    const query = buildSelect(table, args, limit);
+    return "sql" in query ? done({ table, limit }, query.sql, query.params) : query;
   }
 }
 
 function maxRows(scope: Scope, table: string): number | undefined {
-  const maxima = alternativesFor(scope, "postgres.select").flatMap((p) => (p.table && satisfies(table, p.table) && p.limit?.kind === "range" ? [p.limit.max] : []));
+  const maxima = alternativesFor(scope, "postgres.select").flatMap((p) =>
+    p.table && satisfies(table, p.table) && p.limit?.kind === "range" ? [p.limit.max] : [],
+  );
   return maxima.length ? Math.max(...maxima) : undefined;
 }
 
-function buildSelect(table: string, args: Record<string, unknown>, limit: unknown): string | Resolved {
+function buildSelect(table: string, args: Record<string, unknown>, limit: unknown): { sql: string; params: unknown[] } | Resolved {
   const bad = (m: string) => refuse("invalid_arguments", m);
   const ident = (v: unknown) => (typeof v === "string" && IDENT.test(v) ? `"${v}"` : null);
   if (!Number.isSafeInteger(limit) || (limit as number) < 1) return bad('"limit" must be a whole number of at least 1.');
@@ -121,6 +127,7 @@ function buildSelect(table: string, args: Record<string, unknown>, limit: unknow
     columns = names.join(", ");
   }
   const where: string[] = [];
+  const params: unknown[] = [];
   if (args.where !== undefined) {
     if (!Array.isArray(args.where)) return bad('"where" must be a list.');
     for (const w of args.where) {
@@ -131,9 +138,11 @@ function buildSelect(table: string, args: Record<string, unknown>, limit: unknow
         where.push(`${c} ${op}`);
         continue;
       }
-      const value = w.value === undefined || w.value === null ? null : quoteLiteral(w.value);
-      if (value === null) return bad("A filter value must be text, a number or true/false.");
-      where.push(`${c} ${op} ${value}`);
+      const usable =
+        typeof w.value === "boolean" || (typeof w.value === "number" && Number.isFinite(w.value)) || (typeof w.value === "string" && !w.value.includes("\0"));
+      if (!usable) return bad("A filter value must be text, a number or true/false.");
+      params.push(w.value);
+      where.push(`${c} ${op} $${params.length}`);
     }
   }
   let order = "";
@@ -143,5 +152,6 @@ function buildSelect(table: string, args: Record<string, unknown>, limit: unknow
     if (!c || (o?.direction !== undefined && o.direction !== "asc" && o.direction !== "desc")) return bad('"order_by" is not valid.');
     order = ` ORDER BY ${c} ${o?.direction === "desc" ? "DESC" : "ASC"}`;
   }
-  return `SELECT ${columns} FROM ${quoteTable(table)}${where.length ? ` WHERE ${where.join(" AND ")}` : ""}${order} LIMIT ${limit}`;
+  const sql = `SELECT ${columns} FROM ${quoteTable(table)}${where.length ? ` WHERE ${where.join(" AND ")}` : ""}${order} LIMIT ${limit}`;
+  return { sql, params };
 }

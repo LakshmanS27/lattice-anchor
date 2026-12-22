@@ -1,8 +1,19 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { alternativesFor, isWithin } from "../scope/ops.js";
 import type { Params, Scope } from "../scope/types.js";
-import { type Adapter, badHandle, checkShape, granted, handleSchema, type JsonSchema, type Lookup, refuse, type Resolved, type Resource, type UpstreamTool } from "./types.js";
+import {
+  type Adapter,
+  badHandle,
+  granted,
+  handleSchema,
+  type JsonSchema,
+  type Lookup,
+  type Resolved,
+  type Resource,
+  refuse,
+  type UpstreamTool,
+} from "./types.js";
 
 export type Access = "read" | "read-write" | "full";
 export interface FsEntry {
@@ -39,6 +50,15 @@ export function filesystemScope(entries: FsEntry[]): Scope {
   return { tools };
 }
 
+/** Spellings that some programs treat as the same name. */
+const fold = (name: string) => name.normalize("NFKC").replace(/\p{Zs}/gu, " ");
+
+/** True if a missing name has an existing look-alike, which another program might open instead. */
+function hasLookalike(dir: string, name: string): boolean {
+  const wanted = fold(name);
+  return readdirSync(dir).some((entry) => fold(entry) === wanted);
+}
+
 /** Real location of a path that may not exist yet. Null if it cannot be decided safely. */
 export function canonicalPath(abs: string): string | null {
   if (abs.includes("\0")) return null;
@@ -58,12 +78,19 @@ export function canonicalPath(abs: string): string | null {
     }
     const parent = dirname(current);
     if (parent === current) return null;
+    try {
+      if (hasLookalike(parent, basename(current))) return null;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
     rest.unshift(basename(current));
     current = parent;
   }
 }
 
-const PROTECTED_NAMES = [".git", ".claude"];
+/** Protected at any depth: a policy or settings file planted in a subfolder would be used if work started there. */
+const PROTECTED_NAMES = [".git", ".claude", ".mcp.json", "lattice.yaml"];
+const MAX_MOVE_ENTRIES = 5000;
 
 /** Places no agent may change, whatever its scope says. */
 export class ProtectedPaths {
@@ -74,6 +101,28 @@ export class ProtectedPaths {
     this.noRead = noRead.map(norm);
     this.noWrite = [...noWrite, ...noRead].map(norm);
   }
+  /** Folders that contain private broker files cannot be given to agents, since searches would reach inside. */
+  exposes(dir: string): boolean {
+    return this.noRead.some((d) => isWithin(d, dir.toLowerCase()) || isWithin(dir.toLowerCase(), d));
+  }
+
+  /** True if moving this folder would carry a protected item with it, or it is too big to be sure. */
+  carries(dir: string): boolean {
+    try {
+      if (!lstatSync(dir).isDirectory()) return false;
+      let seen = 0;
+      const queue = [dir];
+      for (let d = queue.pop(); d !== undefined; d = queue.pop())
+        for (const e of readdirSync(d, { withFileTypes: true })) {
+          if (++seen > MAX_MOVE_ENTRIES || PROTECTED_NAMES.includes(e.name.toLowerCase())) return true;
+          if (e.isDirectory()) queue.push(join(d, e.name));
+        }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
   blocks(path: string, changes: boolean): boolean {
     // Case-insensitive on purpose: some WSL and macOS disks ignore case.
     const p = path.toLowerCase();
@@ -88,11 +137,13 @@ const pathParam = { type: "string", description: 'Path relative to the root, suc
 
 export class FilesystemAdapter implements Adapter {
   readonly server = "filesystem";
-  constructor(private readonly protectedPaths: ProtectedPaths) {}
+  constructor(readonly protectedPaths: ProtectedPaths) {}
 
   project(upstream: UpstreamTool[], scope: Scope): UpstreamTool[] {
     const allowed = new Set(granted(scope, this.server));
-    return upstream.filter((t) => allowed.has(t.name)).map((t) => ({ name: t.name, description: DESCRIPTIONS[t.name] ?? t.name, inputSchema: visibleSchema(t) }));
+    return upstream
+      .filter((t) => allowed.has(t.name))
+      .map((t) => ({ name: t.name, description: DESCRIPTIONS[t.name] ?? t.name, inputSchema: visibleSchema(t) }));
   }
 
   resources(scope: Scope): Resource[] {
@@ -115,11 +166,14 @@ export class FilesystemAdapter implements Adapter {
       if (root === undefined) return badHandle(rootParam);
       const relative = args[name];
       if (typeof relative !== "string") return refuse("invalid_arguments", `"${name}" must be text.`);
-      if (isAbsolute(relative) || relative.startsWith("~")) return refuse("invalid_arguments", `"${name}" must be relative to the root handle, not an absolute path.`);
+      if (isAbsolute(relative) || relative.startsWith("~"))
+        return refuse("invalid_arguments", `"${name}" must be relative to the root handle, not an absolute path.`);
       if (relative.split(/[\\/]/).includes("..")) return refuse("argument_out_of_scope", `"${name}" cannot contain "..".`);
       const changes = two ? two[name as "source" | "destination"] : CHANGES.has(tool);
       const checked = this.checkPath(join(root, relative), changes);
       if (typeof checked !== "string") return checked;
+      if (tool === "move_file" && name === "source" && this.protectedPaths.carries(checked))
+        return refuse("protected_path", "That folder contains protected files, or is too large to check, so it cannot be moved.");
       if (!isWithin(checked, root)) return refuse("argument_out_of_scope", `"${name}" leads outside its root.`);
       canonical[name] = checked;
       handles.push(args[rootParam] as string);
@@ -133,7 +187,9 @@ export class FilesystemAdapter implements Adapter {
   checkPath(abs: string, changes: boolean): string | (Resolved & { ok: false }) {
     const real = canonicalPath(abs);
     if (!real) return refuse("argument_out_of_scope", "That path cannot be checked safely.") as Resolved & { ok: false };
-    if (this.protectedPaths.blocks(real, changes)) return refuse("protected_path", "That location is protected and cannot be used by an agent.") as Resolved & { ok: false };
+    // Both spellings: a protected name may itself be a link to somewhere ordinary.
+    if (this.protectedPaths.blocks(real, changes) || this.protectedPaths.blocks(resolve(abs), changes))
+      return refuse("protected_path", "That location is protected and cannot be used by an agent.") as Resolved & { ok: false };
     return real;
   }
 }
@@ -171,5 +227,3 @@ function visibleSchema(tool: UpstreamTool): JsonSchema {
   for (const k of tool.inputSchema.required ?? []) if (!pathNames.includes(k)) required.push(k);
   return { type: "object", properties, required, additionalProperties: false };
 }
-
-export { checkShape };

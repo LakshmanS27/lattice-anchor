@@ -48,8 +48,9 @@ interface PendingSpawn {
   maybe: number;
 }
 
-const PENDING_TTL = 10 * 60_000;
-const FINISHED_GRACE = 30_000;
+const NO_PARENT_TTL = 10 * 60_000;
+/** How long a finished spawn, or one whose parent ended, can still explain a late start. */
+const FINISHED_GRACE = 60_000;
 
 export interface EpochDeps {
   dbFile: string;
@@ -65,6 +66,9 @@ export class EpochManager {
   private readonly pending: PendingSpawn[] = [];
   private readonly requests = new Map<string, Scope>();
   private readonly now: () => number;
+  /** Compactions that have not been saved yet. Until they are, the agent's old permissions must not be used. */
+  private readonly overdue = new Map<string, string[]>();
+  private compacting: string | undefined;
   /** The session this broker is serving. Other brokers may share the database. */
   currentSession: string | undefined;
 
@@ -72,7 +76,7 @@ export class EpochManager {
     this.now = d.now ?? Date.now;
     this.db = new DatabaseSync(d.dbFile);
     this.db.exec(`
-      PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;
+      PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS epochs (
         id TEXT PRIMARY KEY, session TEXT NOT NULL, agent TEXT NOT NULL, agent_type TEXT, parents TEXT NOT NULL,
         scope TEXT NOT NULL, base TEXT NOT NULL, token TEXT NOT NULL, commit_hash TEXT NOT NULL,
@@ -91,9 +95,18 @@ export class EpochManager {
 
   // ── Reading ──────────────────────────────────────────────────────────
 
+  /** Throws, which refuses the call, if a compaction could not be saved. */
   active(session: string, agent: string): Epoch | undefined {
+    const key = `${session}\0${agent}`;
+    const drop = this.overdue.get(key);
+    if (drop && this.compacting !== key) {
+      if (this.depth > 0) throw new Error("an earlier compaction is not saved yet");
+      return this.compact(session, agent, drop);
+    }
     // A parent's expiry must reach its children even if only the child is busy.
-    const link = this.db.prepare("SELECT parents FROM epochs WHERE session = ? AND agent = ? AND active = 1").get(session, agent) as { parents: string } | undefined;
+    const link = this.db.prepare("SELECT parents FROM epochs WHERE session = ? AND agent = ? AND active = 1").get(session, agent) as
+      | { parents: string }
+      | undefined;
     if (!link) return undefined;
     if ((JSON.parse(link.parents) as string[]).some((p) => !this.active(session, p))) {
       this.stopOrphan(session, agent);
@@ -108,6 +121,8 @@ export class EpochManager {
     }
     if (epoch.tempExpires !== null && epoch.tempExpires <= this.now()) {
       this.tx(() => {
+        // Another broker may have ended it since it was read.
+        if (!this.db.prepare("SELECT 1 FROM epochs WHERE id = ? AND active = 1").get(epoch.id)) return;
         this.advance(epoch, epoch.base, "temporary grant ended", { temp: null });
         this.propagate(session, agent);
       });
@@ -126,9 +141,8 @@ export class EpochManager {
     return row && fromRow(row);
   }
 
-  private latestSession(): string | undefined {
-    const row = this.db.prepare("SELECT session FROM epochs WHERE agent = ? AND session NOT LIKE 'credential-%' ORDER BY ord DESC LIMIT 1").get(MAIN) as { session: string } | undefined;
-    return row?.session;
+  isChild(session: string, parent: string, agent: string): boolean {
+    return this.last(session, agent)?.parents.includes(parent) ?? false;
   }
 
   listActive(): Epoch[] {
@@ -138,13 +152,17 @@ export class EpochManager {
   lookup(epoch: Epoch): Lookup {
     return (handle, type) => {
       if (typeof handle !== "string") return undefined;
-      const row = this.db.prepare("SELECT value FROM handles WHERE id = ? AND epoch = ? AND type = ?").get(handle, epoch.id, type) as { value: string } | undefined;
+      const row = this.db.prepare("SELECT value FROM handles WHERE id = ? AND epoch = ? AND type = ?").get(handle, epoch.id, type) as
+        | { value: string }
+        | undefined;
       return row?.value;
     };
   }
 
   handles(epoch: Epoch): (Resource & { id: string })[] {
-    return this.db.prepare("SELECT id, type, value FROM handles WHERE epoch = ? ORDER BY type, value").all(epoch.id) as unknown as (Resource & { id: string })[];
+    return this.db.prepare("SELECT id, type, value FROM handles WHERE epoch = ? ORDER BY type, value").all(epoch.id) as unknown as (Resource & {
+      id: string;
+    })[];
   }
 
   authorize(epoch: Epoch, call: ToolCall): Decision {
@@ -158,22 +176,39 @@ export class EpochManager {
     return this.tx(() => {
       let start = scope;
       const known = this.last(session, MAIN);
-      const previous = known ?? (source === "fork" || source === "resume" ? this.previousSession(session) : undefined);
-      if (previous) start = meet(scope, previous.base);
+      if (known) start = meet(scope, known.base);
+      else if (source === "fork" || source === "resume") start = meet(scope, ...this.everyLastBase());
       this.revokeAll(session, "session restarted");
       this.currentSession = session;
-      return this.create({ session, agent: MAIN, agentType: null, from: [], scope: start, base: start, expires: this.now() + ttlMs, temp: null, reason: `session ${source}` });
+      return this.create({
+        session,
+        agent: MAIN,
+        agentType: null,
+        from: [],
+        scope: start,
+        base: start,
+        expires: this.now() + ttlMs,
+        temp: null,
+        reason: `session ${source}`,
+      });
     });
   }
 
-  private previousSession(session: string): Epoch | undefined {
-    const latest = this.latestSession();
-    return latest && latest !== session ? this.last(latest, MAIN) : undefined;
+  /** The host does not say which session a fork came from, so it gets only what all of them had. */
+  private everyLastBase(): Scope[] {
+    const rows = this.db
+      .prepare(
+        "SELECT DISTINCT base FROM epochs e WHERE agent = ? AND session NOT LIKE 'credential-%' AND ord = (SELECT MAX(ord) FROM epochs x WHERE x.session = e.session AND x.agent = e.agent)",
+      )
+      .all(MAIN) as { base: string }[];
+    return rows.map((r) => JSON.parse(r.base));
   }
 
   /** An independent agent, identified by its own credential rather than by hooks. */
   startStandalone(session: string, agentType: string, scope: Scope, ttlMs: number): Epoch {
-    return this.tx(() => this.create({ session, agent: MAIN, agentType, from: [], scope, base: scope, expires: this.now() + ttlMs, temp: null, reason: "credential issued" }));
+    return this.tx(() =>
+      this.create({ session, agent: MAIN, agentType, from: [], scope, base: scope, expires: this.now() + ttlMs, temp: null, reason: "credential issued" }),
+    );
   }
 
   /** Applies to the next subagent this agent starts. */
@@ -208,17 +243,27 @@ export class EpochManager {
         if (current) return current;
         const parents = known.parents.map((p) => this.active(session, p));
         const alive = parents.length > 0 && parents.every((p) => p !== undefined);
-        const scope = alive ? meet(known.base, ...parents.map((p) => (p as Epoch).scope)) : EMPTY_SCOPE;
-        return this.create({ session, agent, agentType: known.agentType, from: alive ? (parents as Epoch[]) : [], scope, base: scope, expires: parents[0]?.expires ?? this.now(), temp: null, reason: "subagent resumed" });
+        const scope = alive ? meet(known.base, profile(known.agentType ?? ""), ...parents.map((p) => (p as Epoch).scope)) : EMPTY_SCOPE;
+        return this.create({
+          session,
+          agent,
+          agentType: known.agentType,
+          from: alive ? (parents as Epoch[]) : [],
+          scope,
+          base: scope,
+          expires: parents[0]?.expires ?? this.now(),
+          temp: null,
+          reason: "subagent resumed",
+        });
       }
       const now = this.now();
       for (let i = this.pending.length - 1; i >= 0; i--) {
         const p = this.pending[i] as PendingSpawn;
-        if (now - p.created > PENDING_TTL || (p.finished !== undefined && now - p.finished > FINISHED_GRACE)) this.pending.splice(i, 1);
+        if (p.finished === undefined && p.session === session && !this.active(session, p.parent)) p.finished = now;
+        if (p.finished !== undefined && now - p.finished > FINISHED_GRACE) this.pending.splice(i, 1);
       }
-      const here = this.pending.filter((p) => p.session === session);
-      const sameType = here.filter((p) => p.type === type);
-      const candidates = sameType.length ? sameType : here;
+      // A start that matches no request gets nothing, and must not use up a request that belongs to another.
+      const candidates = this.pending.filter((p) => p.session === session && p.type.trim().toLowerCase() === type.trim().toLowerCase());
       const parents = candidates.map((p) => this.active(session, p.parent));
       const alive = parents.length > 0 && parents.every((p) => p !== undefined);
       let scope: Scope = EMPTY_SCOPE;
@@ -228,30 +273,54 @@ export class EpochManager {
       }
       this.settle(candidates);
       const from = alive ? [...new Map((parents as Epoch[]).map((p) => [p.id, p])).values()] : [];
-      return this.create({ session, agent, agentType: type, from, scope, base: scope, expires: Math.min(...from.map((p) => p.expires), from.length ? Infinity : now + PENDING_TTL), temp: null, reason: "subagent started" });
+      return this.create({
+        session,
+        agent,
+        agentType: type,
+        from,
+        scope,
+        base: scope,
+        expires: Math.min(...from.map((p) => p.expires), from.length ? Infinity : now + NO_PARENT_TTL),
+        temp: null,
+        reason: "subagent started",
+      });
     });
   }
 
   /** Marks spawns as used, so a running parent is not mistaken for the parent of its own child's children. */
   private settle(candidates: PendingSpawn[]): void {
+    if (!candidates.length) return;
     const key = (p: PendingSpawn) => `${p.parent}\0${p.type}\0${p.requested ? scopeHash(p.requested) : ""}`;
     const drop = (ps: PendingSpawn[]) => {
       for (const p of ps) this.pending.splice(this.pending.indexOf(p), 1);
     };
-    if (new Set(candidates.map(key)).size <= 1) return drop(candidates.slice(0, 1));
+    if (new Set(candidates.map(key)).size <= 1) {
+      drop(candidates.slice(0, 1));
+      return;
+    }
     for (const p of candidates) p.maybe++;
     if (candidates.every((p) => p.maybe >= candidates.length)) drop(candidates);
   }
 
   /** Old handles stop working, temporary grants end, and `drop` is removed for good. */
   compact(session: string, agent: string, drop: string[]): Epoch | undefined {
-    return this.tx(() => {
-      const epoch = this.active(session, agent);
-      if (!epoch) return undefined;
-      const next = this.advance(epoch, without(epoch.base, drop), "conversation compacted", { temp: null });
-      this.propagate(session, agent);
+    const key = `${session}\0${agent}`;
+    this.overdue.set(key, drop);
+    const outer = this.compacting;
+    this.compacting = key;
+    try {
+      const next = this.tx(() => {
+        const epoch = this.active(session, agent);
+        if (!epoch) return undefined;
+        const out = this.advance(epoch, without(epoch.base, drop), "conversation compacted", { temp: null });
+        this.propagate(session, agent);
+        return out;
+      });
+      this.overdue.delete(key);
       return next;
-    });
+    } finally {
+      this.compacting = outer;
+    }
   }
 
   /** Only reachable from the person's own terminal. Starts a new root of authority. */
@@ -262,7 +331,18 @@ export class EpochManager {
       this.deactivate(epoch, "grant");
       const scope = joinForHumanGrant(epoch.scope, extra);
       const until = Math.min(epoch.expires, this.now() + ttlMs);
-      return this.create({ session, agent: MAIN, agentType: epoch.agentType, from: [], scope, base: epoch.base, expires: epoch.expires, temp: Math.min(until, epoch.tempExpires ?? until), reason: "grant by user", kind: "grant" });
+      return this.create({
+        session,
+        agent: MAIN,
+        agentType: epoch.agentType,
+        from: [],
+        scope,
+        base: epoch.base,
+        expires: epoch.expires,
+        temp: Math.min(until, epoch.tempExpires ?? until),
+        reason: "grant by user",
+        kind: "grant",
+      });
     });
   }
 
@@ -285,8 +365,10 @@ export class EpochManager {
   }
 
   private revoke(epoch: Epoch, reason: string): void {
-    this.deactivate(epoch, reason, true);
-    for (const child of this.children(epoch.session, epoch.agent)) this.revoke(child, "parent ended");
+    this.tx(() => {
+      this.deactivate(epoch, reason, true);
+      for (const child of this.children(epoch.session, epoch.agent)) this.revoke(child, "parent ended");
+    });
   }
 
   private children(session: string, agent: string): Epoch[] {
@@ -327,7 +409,19 @@ export class EpochManager {
     const [parent] = o.from;
     const token = parent ? this.d.tokens.attenuate(parent.token, scope, o.expires) : this.d.tokens.mint(scope, o.expires);
     return this.insert(
-      { id: "", commit: "", session: o.session, agent: o.agent, agentType: o.agentType, parents: o.from.map((p) => p.agent), scope, base: normalize(o.base), token, expires: o.expires, tempExpires: o.temp },
+      {
+        id: "",
+        commit: "",
+        session: o.session,
+        agent: o.agent,
+        agentType: o.agentType,
+        parents: o.from.map((p) => p.agent),
+        scope,
+        base: normalize(o.base),
+        token,
+        expires: o.expires,
+        tempExpires: o.temp,
+      },
       parent?.commit ?? "",
       o.reason,
       o.kind ?? "epoch",
@@ -343,7 +437,19 @@ export class EpochManager {
         `INSERT INTO epochs (id, session, agent, agent_type, parents, scope, base, token, commit_hash, expires, temp_expires, active, ord)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, (SELECT COALESCE(MAX(ord), 0) + 1 FROM epochs))`,
       )
-      .run(id, e.session, e.agent, e.agentType, JSON.stringify(e.parents), JSON.stringify(epoch.scope), JSON.stringify(epoch.base), e.token, commit, e.expires, e.tempExpires);
+      .run(
+        id,
+        e.session,
+        e.agent,
+        e.agentType,
+        JSON.stringify(e.parents),
+        JSON.stringify(epoch.scope),
+        JSON.stringify(epoch.base),
+        e.token,
+        commit,
+        e.expires,
+        e.tempExpires,
+      );
     const add = this.db.prepare("INSERT INTO handles (id, epoch, type, value) VALUES (?, ?, ?, ?)");
     for (const r of this.d.resources(epoch.scope)) add.run(`h_${randomBytes(16).toString("base64url")}`, id, r.type, r.value);
     this.d.receipts.append({ kind, ...ids(epoch), commit, reason });
@@ -359,8 +465,8 @@ export class EpochManager {
   private depth = 0;
   private tx<T>(fn: () => T): T {
     if (this.depth > 0) return fn();
-    this.depth++;
     this.db.exec("BEGIN IMMEDIATE");
+    this.depth++;
     try {
       const out = fn();
       this.db.exec("COMMIT");

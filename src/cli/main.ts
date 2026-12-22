@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { conflictingFlag, launchClaude, MIN_CLAUDE, versionOk } from "../host-claude/launch.js";
 import { loadPolicy, type Policy, PolicyError } from "../policy/policy.js";
-import { checkpointValid, listLogs, makeCheckpoint, openKeys, verifyLog } from "../receipts/log.js";
+import { checkpointValid, listLogs, makeCheckpoint, openKeys, verifyFolder } from "../receipts/log.js";
 import { announce, type BrokerInfo, findPolicy, POLICY_FILE, runningBrokers, stateDirFor } from "./state.js";
 
 const HELP = `lattice: permissions for coding agents that can only shrink
@@ -17,7 +17,7 @@ const HELP = `lattice: permissions for coding agents that can only shrink
   lattice status                   Show running agents and what each can use
   lattice grant --root <dir>[:read|read-write|full] [--table s.t] [--repo o/r] [--minutes 30]
                                    Temporarily give the current session more
-  lattice approve-tools            Accept tools that changed since they were first seen
+  lattice approve-tools [--yes]    Show tools that changed since first seen, and accept them
   lattice verify [--checkpoint f]  Check the receipt logs
   lattice checkpoint               Print a signed checkpoint to keep somewhere else
   lattice serve                    Run the broker alone, for other MCP clients
@@ -73,7 +73,8 @@ async function startBroker() {
   const running = await serve(broker);
   const withdraw = announce(stateDir, { pid: process.pid, url: running.url, admin: running.secrets.admin });
   for (const p of broker.problems) process.stderr.write(`lattice: ${p}\n`);
-  if (policy.file.shell === "allow-unsafe") process.stderr.write("lattice: WARNING: shell is allow-unsafe. An agent can bypass every limit using shell commands.\n");
+  if (policy.file.shell === "allow-unsafe")
+    process.stderr.write("lattice: WARNING: shell is allow-unsafe. An agent can bypass every limit using shell commands.\n");
   let closed = false;
   const stop = async () => {
     if (closed) return;
@@ -98,22 +99,58 @@ async function run(args: string[]): Promise<number> {
   }
   if (!versionOk(version)) throw new UserError(`Claude Code ${MIN_CLAUDE.join(".")} or later is needed. Older versions let calls through when a hook fails.`);
   const b = await startBroker();
-  const child = launchClaude({ claude, args: passed, running: b.running, policy: b.policy, stateDir: b.stateDir, cli: fileURLToPath(import.meta.url), env: process.env });
+  try {
+    return await supervise(b, claude, passed);
+  } finally {
+    await b.stop();
+  }
+}
+
+const HOOK_DEADLINE = 20_000;
+
+async function supervise(b: Awaited<ReturnType<typeof startBroker>>, claude: string, passed: string[]): Promise<number> {
+  const child = launchClaude({
+    claude,
+    args: passed,
+    running: b.running,
+    policy: b.policy,
+    stateDir: b.stateDir,
+    cli: fileURLToPath(import.meta.url),
+    env: process.env,
+  });
   // Ctrl+C belongs to Claude Code. Leave when it does.
   process.on("SIGINT", () => {});
   process.on("SIGTERM", () => child.kill("SIGTERM"));
-  const code = await new Promise<number>((done) => {
-    child.once("exit", (c) => done(c ?? 1));
-    child.once("error", () => done(1));
-  });
-  await b.stop();
-  return code;
+  // Managed settings can switch hooks off. Built-in tools would then be unlimited, so stop.
+  let timer: NodeJS.Timeout | undefined;
+  b.broker.onHostConnected = () => {
+    if (b.broker.hooksSeen) return;
+    timer ??= setTimeout(() => {
+      if (b.broker.hooksSeen) return;
+      process.stderr.write(
+        "\nlattice: Claude Code is not running lattice's hooks, so nothing would be limited. It was stopped. Check for managed settings that disable hooks.\n",
+      );
+      child.kill("SIGTERM");
+    }, Number(process.env.LATTICE_HOOK_DEADLINE_MS) || HOOK_DEADLINE);
+  };
+  try {
+    return await new Promise<number>((done) => {
+      child.once("exit", (c) => done(c ?? 1));
+      child.once("error", () => done(1));
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function hook(): Promise<number> {
   const chunks: Buffer[] = [];
   for await (const c of process.stdin) chunks.push(c as Buffer);
-  const r = await fetch(`${process.env.LATTICE_URL}/hook`, { method: "POST", headers: { authorization: `Bearer ${process.env.LATTICE_HOOK_TOKEN}` }, body: Buffer.concat(chunks) });
+  const r = await fetch(`${process.env.LATTICE_URL}/hook`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${process.env.LATTICE_HOOK_TOKEN}` },
+    body: Buffer.concat(chunks),
+  });
   if (!r.ok) throw new Error("hook refused");
   process.stdout.write(await r.text());
   return 0;
@@ -123,21 +160,32 @@ async function stdio(agent: string): Promise<void> {
   const { stateDir } = policyOrFail();
   const info = oneBroker(stateDir);
   const { token } = await admin(info, "credential", { agent });
-  const [{ Client, StreamableHTTPClientTransport }, { serveStdio }, { mcpServer }] = await Promise.all([import("@modelcontextprotocol/client"), import("@modelcontextprotocol/server/stdio"), import("../proxy/http.js")]);
+  const [{ Client, StreamableHTTPClientTransport }, { serveStdio }, { mcpServer }] = await Promise.all([
+    import("@modelcontextprotocol/client"),
+    import("@modelcontextprotocol/server/stdio"),
+    import("../proxy/http.js"),
+  ]);
   const client = new Client({ name: "lattice-stdio", version: "0.1.0" });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${info.url}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
   const tools = async () => (await client.listTools()).tools;
   let list = await tools();
   serveStdio(() =>
-    mcpServer({ kind: "session" }, {
-      listTools: () => {
-        void tools().then((t) => {
-          list = t;
-        }, () => {});
-        return list as never;
+    mcpServer(
+      { kind: "session" },
+      {
+        listTools: () => {
+          void tools().then(
+            (t) => {
+              list = t;
+            },
+            () => {},
+          );
+          return list as never;
+        },
+        callTool: async (_p, name, args, _id, signal) =>
+          (await client.callTool({ name, arguments: args }, { timeout: 600_000, ...(signal ? { signal } : {}) })) as never,
       },
-      callTool: async (_p, name, args, _id, signal) => (await client.callTool({ name, arguments: args }, { timeout: 600_000, ...(signal ? { signal } : {}) })) as never,
-    }),
+    ),
   );
   process.stdin.once("end", () => process.exit(0));
 }
@@ -174,6 +222,8 @@ function doctor(): number {
   say("\nNot protected:");
   if (policy.file.shell === "allow-unsafe") warn("Shell commands are on. They can bypass every limit, including this policy file.");
   if (policy.file.web === "allow") warn("Web access is on. An agent could send out anything it can read.");
+  if (existsSync("/etc/claude-code/managed-settings.json"))
+    warn("Managed Claude Code settings exist. If they disable hooks, lattice run will stop Claude Code.");
   warn('Starting "claude" directly instead of "lattice run" skips lattice completely.');
   warn("Other programs running as your user can read lattice's keys and change its files.");
   for (const d of policy.labels.keys()) {
@@ -185,7 +235,8 @@ function doctor(): number {
 
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
-  const opts = (options: NonNullable<Parameters<typeof parseArgs>[0]>["options"]) => parseArgs({ args: rest, options, strict: true }).values as Record<string, string | string[] | undefined>;
+  const opts = (options: NonNullable<Parameters<typeof parseArgs>[0]>["options"]) =>
+    parseArgs({ args: rest, options, strict: true }).values as Record<string, string | string[] | boolean | undefined>;
   switch (command) {
     case "init": {
       const path = join(process.cwd(), POLICY_FILE);
@@ -217,23 +268,57 @@ async function main(argv: string[]): Promise<number> {
     case "doctor":
       return doctor();
     case "status": {
-      const s = (await admin(oneBroker(policyOrFail().stateDir), "status")) as unknown as { shell: string; problems: string[]; agents: { agent: string; type: string | null; parents: string[]; tools: string[]; resources: string[]; temporaryUntil: number | null }[] };
+      const s = (await admin(oneBroker(policyOrFail().stateDir), "status")) as unknown as {
+        shell: string;
+        problems: string[];
+        agents: { agent: string; type: string | null; parents: string[]; tools: string[]; resources: string[]; temporaryUntil: number | null }[];
+      };
       say(`Shell: ${s.shell}`);
       for (const p of s.problems) say(`Problem: ${p}`);
-      for (const a of s.agents) say(`\n${a.agent}${a.type ? ` (${a.type})` : ""}${a.parents.length ? `, started by ${a.parents.join(" or ")}` : ""}${a.temporaryUntil ? `, temporary grant until ${new Date(a.temporaryUntil).toLocaleTimeString()}` : ""}\n  can use: ${a.resources.join(", ") || "nothing"}\n  tools:   ${a.tools.join(", ") || "none"}`);
+      for (const a of s.agents)
+        say(
+          `\n${a.agent}${a.type ? ` (${a.type})` : ""}${a.parents.length ? `, started by ${a.parents.join(" or ")}` : ""}${a.temporaryUntil ? `, temporary grant until ${new Date(a.temporaryUntil).toLocaleTimeString()}` : ""}\n  can use: ${a.resources.join(", ") || "nothing"}\n  tools:   ${a.tools.join(", ") || "none"}`,
+        );
       if (!s.agents.length) say("No active agents.");
       return 0;
     }
     case "grant": {
-      const v = opts({ root: { type: "string", multiple: true }, table: { type: "string", multiple: true }, repo: { type: "string", multiple: true }, minutes: { type: "string" } });
-      const r = await admin(oneBroker(policyOrFail().stateDir), "grant", { roots: v.root, tables: v.table, repos: v.repo, minutes: v.minutes ? Number(v.minutes) : 30 });
+      const v = opts({
+        root: { type: "string", multiple: true },
+        table: { type: "string", multiple: true },
+        repo: { type: "string", multiple: true },
+        minutes: { type: "string" },
+      });
+      const r = await admin(oneBroker(policyOrFail().stateDir), "grant", {
+        roots: v.root,
+        tables: v.table,
+        repos: v.repo,
+        minutes: v.minutes ? Number(v.minutes) : 30,
+      });
       say(`Granted until ${new Date(r.until as unknown as number).toLocaleTimeString()}, or until the conversation is compacted.`);
       return 0;
     }
     case "approve-tools": {
-      const r = await admin(oneBroker(policyOrFail().stateDir), "approve-tools");
-      const lines = Object.entries(r).map(([s, t]) => `${s}: ${(t as string[]).join(", ")}`);
-      say(lines.length ? `Approved:\n${lines.join("\n")}` : "No tools had changed.");
+      const { yes } = opts({ yes: { type: "boolean" } });
+      const info = oneBroker(policyOrFail().stateDir);
+      const { tools } = (await admin(info, "changed-tools")) as unknown as {
+        tools: { server: string; print: string; tool: { name: string; description?: string; inputSchema: object } }[];
+      };
+      if (!tools.length) {
+        say("No tools have changed.");
+        return 0;
+      }
+      // Descriptions come from the server, so control characters are removed before printing.
+      for (const t of tools)
+        say(
+          `\n${t.server}_${t.tool.name}\n${JSON.stringify({ description: t.tool.description, input: t.tool.inputSchema }, null, 2).replace(/[^\x20-\x7e\n]/g, "?")}`,
+        );
+      if (!yes) {
+        say(`\n${tools.length} new or changed tool(s) are blocked. If you trust these definitions, run: lattice approve-tools --yes`);
+        return 1;
+      }
+      const { approved } = (await admin(info, "approve-tools", { prints: tools.map((t) => t.print) })) as unknown as { approved: string[] };
+      say(`\nApproved: ${approved.join(", ")}`);
       return 0;
     }
     case "verify": {
@@ -242,20 +327,14 @@ async function main(argv: string[]): Promise<number> {
       const keys = openKeys(stateDir);
       const cp = checkpoint ? JSON.parse(readFileSync(checkpoint as string, "utf8")) : undefined;
       if (cp && !checkpointValid(cp, keys.publicPem)) throw new UserError("The checkpoint's own signature is not valid.");
-      const logs = listLogs(join(stateDir, "receipts"));
-      let good = true;
-      for (const f of logs) {
-        const name = f.split("/").at(-1);
-        const r = verifyLog(f, keys.publicPem, cp?.log === name?.replace(/\.jsonl$/, "") ? cp : undefined);
-        good &&= r.ok;
-        say(`${r.ok ? "ok  " : "FAIL"}  ${name}: ${r.ok ? `${r.records} records${r.closed ? "" : ", not closed (still running, crashed, or cut short)"}` : r.error}`);
-      }
-      if (cp && !logs.some((f) => f.endsWith(`/${cp.log}.jsonl`))) {
-        good = false;
-        say(`FAIL  ${cp.log}: the log named in the checkpoint is missing`);
-      }
+      const { logs, problems } = verifyFolder(join(stateDir, "receipts"), keys.publicPem, cp);
+      for (const r of logs)
+        say(
+          `${r.ok ? "ok  " : "FAIL"}  ${r.log}: ${r.ok ? `${r.records} records${r.closed ? "" : ", not closed (still running, crashed, or cut short)"}` : r.error}`,
+        );
+      for (const p of problems) say(`FAIL  ${p}`);
       if (!logs.length) say("No logs yet.");
-      return good ? 0 : 1;
+      return problems.length || logs.some((r) => !r.ok) ? 1 : 0;
     }
     case "checkpoint": {
       const { stateDir } = policyOrFail();
@@ -278,7 +357,8 @@ async function main(argv: string[]): Promise<number> {
 if (realpathSync(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
   const emit = process.emitWarning.bind(process);
   process.emitWarning = ((w: string | Error, ...a: unknown[]) => {
-    if (!String(a[0] && typeof a[0] === "object" ? (a[0] as { type?: string }).type : a[0]).includes("Experimental")) (emit as (...x: unknown[]) => void)(w, ...a);
+    if (!String(a[0] && typeof a[0] === "object" ? (a[0] as { type?: string }).type : a[0]).includes("Experimental"))
+      (emit as (...x: unknown[]) => void)(w, ...a);
   }) as typeof process.emitWarning;
   main(process.argv.slice(2)).then(
     (code) => {

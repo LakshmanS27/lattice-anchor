@@ -1,8 +1,7 @@
 import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import type { Biscuit, PrivateKey } from "@biscuit-auth/biscuit-wasm";
 import { alternativesFor, canonicalJson, isWithin, scopeHash } from "../scope/ops.js";
 import { type Constraint, type Decision, deny, type Params, type Scope, type ToolCall } from "../scope/types.js";
-
-import type { Biscuit, PrivateKey } from "@biscuit-auth/biscuit-wasm";
 
 type Lib = typeof import("@biscuit-auth/biscuit-wasm");
 
@@ -53,10 +52,7 @@ function blockSource(scope: Scope, expires: number): string {
       groups.set(key, group);
     }
   const alternatives = [...groups.values()].map(({ params, tools }) =>
-    [
-      `tool($t), {${tools.map(literal).join(", ")}}.contains($t)`,
-      ...Object.entries(params).map(([n, c], i) => conditions(n, c, i)),
-    ].join(", "),
+    [`tool($t), {${tools.map(literal).join(", ")}}.contains($t)`, ...Object.entries(params).map(([n, c], i) => conditions(n, c, i))].join(", "),
   );
   return [
     `scope_hash("${scopeHash(scope)}");`,
@@ -82,8 +78,7 @@ function requestSource(call: ToolCall, scope: Scope, now: number): string {
     else if (typeof value === "string" || typeof value === "boolean" || typeof value === "number") {
       facts.push(`val(${n}, ${scalarKey(value)})`);
       if (Number.isSafeInteger(value)) facts.push(`int(${n}, ${value})`);
-      if (typeof value === "string" && value.startsWith("/"))
-        for (const d of ancestors(value)) facts.push(`within(${n}, ${literal(d)})`);
+      if (typeof value === "string" && value.startsWith("/")) for (const d of ancestors(value)) facts.push(`within(${n}, ${literal(d)})`);
     }
   }
   return `${facts.join(";\n")};\nallow if true;`;

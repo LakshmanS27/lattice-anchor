@@ -133,7 +133,9 @@ describe("moment 3: compaction", () => {
 
 describe("compaction with drop", () => {
   it("removes permissions for good, for running children and after resume too", async () => {
-    const d = await rig({ policy: `version: 1\nsession: { filesystem: { roots: { src: { path: ./src, access: read-write } } } }\nagents: { writer: inherit }\non_compact: { drop: ["filesystem.write_file"] }\n` });
+    const d = await rig({
+      policy: `version: 1\nsession: { filesystem: { roots: { src: { path: ./src, access: read-write } } } }\nagents: { writer: inherit }\non_compact: { drop: ["filesystem.write_file"] }\n`,
+    });
     d.start();
     d.spawn("writer", "w");
     const w = { file_path: join(d.root, "src/z.ts") };
@@ -182,7 +184,9 @@ describe("records", () => {
     expect(verifyLog(r.broker.receipts.file, r.broker.keys.publicPem).ok).toBe(true);
   });
   it("refuse everything once the log cannot be written", () => {
-    r.broker.receipts.append = () => { throw new Error("disk full"); };
+    r.broker.receipts.append = () => {
+      throw new Error("disk full");
+    };
     expect(r.pre("Read", { file_path: join(r.root, "src/a.ts") }).reason).toContain("broker_halted");
   });
 });

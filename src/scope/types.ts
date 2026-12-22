@@ -5,10 +5,7 @@ export type Scalar = string | number | boolean;
  * except `hidden`, which requires it to be absent.
  */
 export type Constraint =
-  | { kind: "within"; dirs: string[] }
-  | { kind: "oneOf"; values: Scalar[] }
-  | { kind: "range"; min: number; max: number }
-  | { kind: "hidden" };
+  { kind: "within"; dirs: string[] } | { kind: "oneOf"; values: Scalar[] } | { kind: "range"; min: number; max: number } | { kind: "hidden" };
 
 /** Arguments not named here are unconstrained. */
 export type Params = Record<string, Constraint>;

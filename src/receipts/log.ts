@@ -1,10 +1,10 @@
 import { createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
-import { basename, join } from "node:path";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { canonicalJson, sha256 } from "../scope/ops.js";
 
 export interface ReceiptBody {
-  kind: "open" | "decision" | "outcome" | "epoch" | "revoke" | "delegate" | "grant" | "close";
+  kind: "open" | "decision" | "outcome" | "epoch" | "revoke" | "delegate" | "grant" | "approve" | "close";
   session?: string;
   agent?: string;
   epoch?: string;
@@ -18,6 +18,13 @@ export interface ReceiptBody {
   attribution?: "exact" | "ambiguous";
   policy?: string;
   log?: string;
+  /** The logs that existed when this one was opened, so a deleted log is noticed. */
+  after?: Head[];
+}
+export interface Head {
+  log: string;
+  seq: number;
+  hash: string;
 }
 export interface Receipt extends ReceiptBody {
   v: 1;
@@ -48,15 +55,36 @@ export interface ReceiptKeys {
 
 export function openKeys(dir: string): ReceiptKeys {
   const priv = join(dir, "receipt.key");
-  const pub = join(dir, "receipt.pub");
   const mac = join(dir, "mac.key");
   if (!existsSync(priv)) {
     const k = generateKeyPairSync("ed25519");
     writeFileSync(priv, k.privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600, flag: "wx" });
-    writeFileSync(pub, k.publicKey.export({ type: "spki", format: "pem" }), { mode: 0o600 });
   }
   if (!existsSync(mac)) writeFileSync(mac, randomBytes(32), { mode: 0o600, flag: "wx" });
-  return { privatePem: readFileSync(priv, "utf8"), publicPem: readFileSync(pub, "utf8"), mac: readFileSync(mac) };
+  const privatePem = readFileSync(priv, "utf8");
+  const publicPem = createPublicKey(privatePem).export({ type: "spki", format: "pem" }).toString();
+  return { privatePem, publicPem, mac: readFileSync(mac) };
+}
+
+const LINKED_LOGS = 20;
+const TAIL = 64 * 1024;
+
+/** Last complete record of a log, which may still be growing. */
+function head(file: string): Head | undefined {
+  const fd = openSync(file, "r");
+  try {
+    const { size } = fstatSync(fd);
+    const buf = Buffer.alloc(Math.min(size, TAIL));
+    readSync(fd, buf, 0, buf.length, size - buf.length);
+    const line = buf.toString("utf8").split("\n").slice(0, -1).at(-1);
+    if (!line) return undefined;
+    const r: Receipt = JSON.parse(line);
+    return { log: basename(file, ".jsonl"), seq: r.seq, hash: hashOf(r) };
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Append-only signed hash chain. One file per broker run, so writers never share a chain. */
@@ -64,6 +92,9 @@ export class ReceiptLog {
   private seq = 0;
   private prev = GENESIS;
   private readonly fd: number;
+  /** Set after any failed write. A log with a gap must never continue. */
+  private broken = false;
+  private closed = false;
   private readonly key;
   readonly id: string;
 
@@ -73,16 +104,30 @@ export class ReceiptLog {
     policyHash: string,
   ) {
     this.id = basename(file, ".jsonl");
+    const after = listLogs(dirname(file))
+      .slice(-LINKED_LOGS)
+      .flatMap((f) => head(f) ?? []);
     this.fd = openSync(file, "ax", 0o600);
     this.key = createPrivateKey(keys.privatePem);
-    this.append({ kind: "open", policy: policyHash, log: this.id });
+    this.append({ kind: "open", policy: policyHash, log: this.id, after });
   }
 
   /** Throws if the record cannot be written. Callers must then refuse the action. */
   append(body: ReceiptBody): number {
+    if (this.broken || this.closed) throw new Error("the log cannot be written");
     const r: Receipt = { v: 1, seq: this.seq, ts: new Date().toISOString(), ...body, prev: this.prev, sig: "" };
     r.sig = sign(null, unsigned(r), this.key).toString("base64url");
-    writeSync(this.fd, `${JSON.stringify(r)}\n`);
+    const bytes = Buffer.from(`${JSON.stringify(r)}\n`);
+    try {
+      for (let at = 0; at < bytes.length; ) {
+        const n = writeSync(this.fd, bytes, at);
+        if (n <= 0) throw new Error("nothing was written");
+        at += n;
+      }
+    } catch (e) {
+      this.broken = true;
+      throw e;
+    }
     this.prev = hashOf(r);
     return this.seq++;
   }
@@ -93,8 +138,13 @@ export class ReceiptLog {
   }
 
   close(): void {
-    this.append({ kind: "close" });
-    closeSync(this.fd);
+    if (this.closed) return;
+    try {
+      this.append({ kind: "close" });
+    } finally {
+      this.closed = true;
+      closeSync(this.fd);
+    }
   }
 }
 
@@ -136,6 +186,40 @@ export function verifyLog(file: string, publicPem: string, checkpoint?: Checkpoi
   }
   if (checkpoint && !seen) return fail(lines.length, `log ends before checkpoint record ${checkpoint.seq}`);
   return { ok: true, records: lines.length, closed };
+}
+
+export interface FolderResult {
+  logs: ({ log: string } & VerifyResult)[];
+  /** Logs that later logs mention but that are missing or do not match. */
+  problems: string[];
+}
+
+/** Checks every log, and that no log recorded by a later one is missing or was swapped. */
+export function verifyFolder(dir: string, publicPem: string, checkpoint?: Checkpoint): FolderResult {
+  const hashes = new Map<string, string[]>();
+  const opens: Receipt[] = [];
+  const problems = new Set<string>();
+  const logs = listLogs(dir).map((f) => {
+    const log = basename(f, ".jsonl");
+    const result = verifyLog(f, publicPem, checkpoint?.log === log ? checkpoint : undefined);
+    if (result.ok) {
+      const records: Receipt[] = readFileSync(f, "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      hashes.set(log, records.map(hashOf));
+      opens.push(records[0] as Receipt);
+    } else hashes.set(log, []);
+    return { log, ...result };
+  });
+  for (const o of opens)
+    for (const h of o.after ?? []) {
+      const have = hashes.get(h.log);
+      if (!have) problems.add(`${h.log}: this log is missing`);
+      else if (have.length && have[h.seq] !== h.hash) problems.add(`${h.log}: this log was cut short or replaced`);
+    }
+  if (checkpoint && !hashes.has(checkpoint.log)) problems.add(`${checkpoint.log}: this log is missing`);
+  return { logs, problems: [...problems] };
 }
 
 const checkpointBytes = (c: Omit<Checkpoint, "sig">) => Buffer.from(canonicalJson({ log: c.log, seq: c.seq, hash: c.hash }));

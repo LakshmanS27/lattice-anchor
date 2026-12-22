@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { FilesystemAdapter, ProtectedPaths } from "../adapters/filesystem.js";
@@ -12,8 +12,9 @@ import { filesystemLaunch, type Launch, type Policy, PolicyError, profileSchema 
 import { openKeys, type ReceiptBody, type ReceiptKeys, ReceiptLog } from "../receipts/log.js";
 import { authorize, canonicalJson, sha256 } from "../scope/ops.js";
 import { type Decision, type DenyReason, deny, type Scope } from "../scope/types.js";
+import { stateBase, steadyClock } from "../state.js";
 import { TokenAuthority } from "../token/biscuit.js";
-import { connectUpstream, ToolPins, type Upstream, type UpstreamResult } from "./upstream.js";
+import { connectUpstream, fingerprint, ToolPins, type Upstream, type UpstreamResult } from "./upstream.js";
 
 const ADMISSION_TTL = 10 * 60_000;
 export const SCOPE_TOOL = "lattice_scope";
@@ -67,6 +68,12 @@ export class Broker {
   private readonly admissions = new Map<string, Admission>();
   private readonly pins: ToolPins;
   private halted = false;
+  private closed = false;
+  private readonly clock: () => number;
+  /** True once the host has proved that its hooks reach this broker. */
+  hooksSeen = false;
+  /** Called when the host uses the tools connection. */
+  onHostConnected: () => void = () => {};
   private extraDirs: string[] = [];
   /** Tells the MCP layer to announce a changed tool list. */
   onToolsChanged: () => void = () => {};
@@ -79,22 +86,32 @@ export class Broker {
     tokens: TokenAuthority,
     private readonly o: BrokerOptions,
   ) {
+    this.clock = o.now ?? steadyClock();
     const home = homedir();
     this.fs = new FilesystemAdapter(
       new ProtectedPaths(
-        [policy.policyPath, join(policy.projectRoot, ".claude"), join(policy.projectRoot, ".mcp.json"), join(policy.projectRoot, ".git"), join(home, ".claude"), join(home, ".claude.json")],
-        [o.stateDir],
+        [
+          policy.policyPath,
+          join(policy.projectRoot, ".claude"),
+          join(policy.projectRoot, ".mcp.json"),
+          join(policy.projectRoot, ".git"),
+          join(home, ".claude"),
+          join(home, ".claude.json"),
+          ...children(join(policy.projectRoot, ".claude")),
+          ...children(join(home, ".claude")),
+        ],
+        [o.stateDir, stateBase()],
       ),
     );
     this.adapters.set("filesystem", this.fs).set("postgres", new PostgresAdapter()).set("github", new GithubAdapter());
     for (const n of Object.keys(policy.file.session.custom)) this.adapters.set(n, new GenericAdapter(n));
-    this.pins = new ToolPins(join(o.stateDir, "tools.json"));
+    this.pins = new ToolPins(join(o.stateDir, "state.db"));
     this.epochs = new EpochManager({
       dbFile: join(o.stateDir, "state.db"),
       tokens,
       receipts,
       resources: (s) => [...this.adapters.values()].flatMap((a) => a.resources(s)),
-      now: o.now,
+      now: this.clock,
     });
   }
 
@@ -104,12 +121,18 @@ export class Broker {
     const tokens = await TokenAuthority.open(join(o.stateDir, "token.key"));
     const file = join(o.stateDir, "receipts", `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}.jsonl`);
     const broker = new Broker(o.policy, new ReceiptLog(file, keys, o.policy.hash), keys, tokens, o);
+    for (const dir of o.policy.labels.keys()) broker.refuseExposed(dir);
     await Promise.all(Object.entries(o.policy.launches).map(([server, launch]) => broker.connect(server, launch)));
     return broker;
   }
 
+  private refuseExposed(dir: string): void {
+    if (this.fs.protectedPaths.exposes(dir))
+      throw new PolicyError(`${dir} contains or is inside lattice's private files, so it cannot be given to agents. Choose a more specific folder.`);
+  }
+
   private get now(): number {
-    return (this.o.now ?? Date.now)();
+    return this.clock();
   }
 
   private async connect(server: string, launch: Launch): Promise<void> {
@@ -128,8 +151,11 @@ export class Broker {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
     await Promise.allSettled([...this.upstreams.values()].map((u) => u.close()));
     this.epochs.close();
+    this.pins.close();
     try {
       this.receipts.close();
     } catch {
@@ -156,9 +182,7 @@ export class Broker {
     const session = p.kind === "credential" ? p.session : this.epochs.currentSession;
     const epoch = session ? this.epochs.active(session, MAIN) : undefined;
     const scope = epoch?.scope ?? (p.kind === "session" ? this.policy.session : { tools: {} });
-    const tools = [...this.adapters.keys()]
-      .sort()
-      .flatMap((server) => this.visible(server, scope).map((t) => ({ ...t, name: `${server}_${t.name}` })));
+    const tools = [...this.adapters.keys()].sort().flatMap((server) => this.visible(server, scope).map((t) => ({ ...t, name: `${server}_${t.name}` })));
     return p.kind === "credential" ? [SCOPE_SCHEMA, ...tools] : [DELEGATE_SCHEMA, SCOPE_SCHEMA, ...tools];
   }
 
@@ -172,13 +196,17 @@ export class Broker {
     const adapter = this.adapters.get(server) as Adapter;
     const tool = this.visible(server, epoch.scope).find((t) => t.name === name);
     if (!tool) {
-      const raw = this.upstreams.get(server)?.tools().find((t) => t.name === name);
+      const raw = this.upstreams
+        .get(server)
+        ?.tools()
+        .find((t) => t.name === name);
       return deny(raw && !this.pins.trusted(server, raw) ? "tool_quarantined" : "tool_not_granted");
     }
     const shape = checkShape(tool.inputSchema, args);
     if (shape && !shape.ok) return deny(shape.reason, shape.detail);
     const r = adapter.resolve(name, args, this.epochs.lookup(epoch), epoch.scope);
     if (!r.ok) return deny(r.reason, r.detail);
+    if (!this.trustedTools(server).some((t) => t.name === r.upstream.name)) return deny("tool_quarantined");
     const byScope = authorize(r.call, epoch.scope);
     if (!byScope.allow) return byScope;
     const byToken = this.epochs.authorize(epoch, r.call);
@@ -189,8 +217,13 @@ export class Broker {
   /** Records a decision. If it cannot be recorded, nothing is allowed. */
   record(who: { session: string; agent: string; epoch?: string }, tool: string, args: unknown, d: Decision, handles: string[] = []): Verdict {
     if (this.halted) return { allow: false, reason: "broker_halted", message: MESSAGES.broker_halted };
+    let args_mac: string;
+    if (tooDeep(args)) {
+      args_mac = this.receipts.mac("unreadable");
+      d = deny("invalid_arguments", "The arguments are nested too deeply.");
+    } else args_mac = this.receipts.mac(args);
     try {
-      const body: ReceiptBody = { kind: "decision", ...who, tool, args_mac: this.receipts.mac(args), decision: d.allow ? "allow" : "deny" };
+      const body: ReceiptBody = { kind: "decision", ...who, tool: tool.slice(0, 200), args_mac, decision: d.allow ? "allow" : "deny" };
       if (handles.length) body.handles = handles.map((h) => this.receipts.mac(h));
       if (!d.allow) body.reason = d.reason;
       const seq = this.receipts.append(body);
@@ -212,7 +245,7 @@ export class Broker {
   /** Called from the host's pre-tool hook, which is the only place that knows which agent is acting. */
   admit(session: string, agent: string, visibleName: string, args: Record<string, unknown>, toolUseId: string): Verdict {
     const epoch = this.epochs.active(session, agent);
-    const d = epoch ? this.evaluate(epoch, visibleName, args) : deny("unknown_agent");
+    const d = tooDeep(args) ? deny("invalid_arguments") : epoch ? this.evaluate(epoch, visibleName, args) : deny("unknown_agent");
     const v = this.record({ session, agent, epoch: epoch?.id }, visibleName, args, d, d.allow ? d.handles : []);
     if (v.allow) {
       for (const [k, a] of this.admissions) if (this.now - a.created > ADMISSION_TTL) this.admissions.delete(k);
@@ -242,7 +275,11 @@ export class Broker {
   }
 
   async callTool(p: Principal, name: string, args: Record<string, unknown>, toolUseId: unknown, signal?: AbortSignal): Promise<UpstreamResult> {
-    const refuse = (v: Verdict): UpstreamResult => ({ isError: true, content: [{ type: "text", text: v.allow ? "" : `Blocked by lattice (${v.reason}): ${v.message}` }] });
+    const refuse = (v: Verdict): UpstreamResult => ({
+      isError: true,
+      content: [{ type: "text", text: v.allow ? "" : `Blocked by lattice (${v.reason}): ${v.message}` }],
+    });
+    if (tooDeep(args)) return refuse(this.record({ session: "unknown", agent: "unknown" }, name, args, deny("invalid_arguments")));
     let who = { session: p.kind === "credential" ? p.session : "unknown", agent: p.kind === "credential" ? MAIN : "unknown" };
     let seq: number | undefined;
     let ambiguous = false;
@@ -280,9 +317,14 @@ export class Broker {
 
   private delegate(epoch: Epoch, args: Record<string, unknown>): UpstreamResult {
     const parsed = profileSchema.safeParse(args);
-    if (!parsed.success) return { isError: true, content: [{ type: "text", text: `Not a valid request: ${parsed.error.issues[0]?.path.join(".")} ${parsed.error.issues[0]?.message}` }] };
+    if (!parsed.success)
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Not a valid request: ${parsed.error.issues[0]?.path.join(".")} ${parsed.error.issues[0]?.message}` }],
+      };
     try {
-      if (!this.epochs.delegate(epoch, this.policy.request(parsed.data))) return { isError: true, content: [{ type: "text", text: MESSAGES.delegation_too_wide }] };
+      if (!this.epochs.delegate(epoch, this.policy.request(parsed.data)))
+        return { isError: true, content: [{ type: "text", text: MESSAGES.delegation_too_wide }] };
     } catch (e) {
       return { isError: true, content: [{ type: "text", text: e instanceof PolicyError ? e.message : MESSAGES.internal_error }] };
     }
@@ -297,7 +339,11 @@ export class Broker {
       const label = this.policy.labels.get(h.value);
       const only: Scope = { tools: epoch.scope.tools };
       const tools = Object.entries(only.tools)
-        .filter(([, alts]) => alts.some((p) => Object.values(p).some((c) => (c.kind === "within" && c.dirs.includes(h.value)) || (c.kind === "oneOf" && c.values.includes(h.value)))))
+        .filter(([, alts]) =>
+          alts.some((p) =>
+            Object.values(p).some((c) => (c.kind === "within" && c.dirs.includes(h.value)) || (c.kind === "oneOf" && c.values.includes(h.value))),
+          ),
+        )
         .map(([t]) => t.replace(".", "_"));
       const kind = h.type === "dir" ? `folder ${label ? `"${label}" ` : ""}(${h.value})` : h.type === "table" ? `table ${h.value}` : `repository ${h.value}`;
       lines.push(`- ${h.id}: ${kind}. Tools: ${tools.join(", ")}`);
@@ -307,16 +353,23 @@ export class Broker {
     if (!Object.keys(epoch.scope.tools).length) lines.push("- You have no tools or resources.");
     lines.push(this.policy.file.shell === "deny" ? "- Shell commands are off." : "- Shell commands are on and are NOT limited by lattice.");
     lines.push(`- Web access is ${this.policy.file.web === "deny" ? "off" : "on"}.`);
-    if (epoch.tempExpires !== null) lines.push(`- Some of this is a temporary grant that ends at ${new Date(epoch.tempExpires).toISOString()} or when the conversation is compacted.`);
+    if (epoch.tempExpires !== null)
+      lines.push(`- Some of this is a temporary grant that ends at ${new Date(epoch.tempExpires).toISOString()} or when the conversation is compacted.`);
     lines.push("Handles stop working after the conversation is compacted. Call lattice_scope for new ones.");
     return lines.join("\n");
   }
 
   // ── Admin (the person, never an agent) ───────────────────────────────
 
-  async grant(session: string | undefined, fragment: { roots?: { path: string; access: "read" | "read-write" | "full" }[]; tables?: string[]; repos?: string[]; repoAccess?: "read" | "read-write" }, scope: Scope, ttlMs: number): Promise<Epoch | undefined> {
+  async grant(
+    session: string | undefined,
+    fragment: { roots?: { path: string; access: "read" | "read-write" | "full" }[]; tables?: string[]; repos?: string[]; repoAccess?: "read" | "read-write" },
+    scope: Scope,
+    ttlMs: number,
+  ): Promise<Epoch | undefined> {
     const target = session ?? this.epochs.currentSession;
     if (!target) return undefined;
+    for (const r of fragment.roots ?? []) this.refuseExposed(r.path);
     const known = new Set([...this.policy.labels.keys(), ...this.extraDirs]);
     const fresh = (fragment.roots ?? []).map((r) => r.path).filter((d) => !known.has(d));
     if (fresh.length) {
@@ -329,14 +382,40 @@ export class Broker {
     return epoch;
   }
 
-  approveTools(): Record<string, string[]> {
-    const out: Record<string, string[]> = {};
-    for (const [server, up] of this.upstreams) {
-      const changed = this.pins.approve(server, up.tools());
-      if (changed.length) out[server] = changed;
+  /** Tools that are blocked because they are new or changed. */
+  changedTools(): { server: string; tool: UpstreamTool; print: string }[] {
+    return [...this.upstreams].flatMap(([server, up]) =>
+      up
+        .tools()
+        .filter((t) => !this.pins.trusted(server, t))
+        .map((tool) => ({ server, tool, print: fingerprint(tool) })),
+    );
+  }
+
+  /** Accepts exactly the versions the person was shown. */
+  approveTools(prints: string[]): string[] {
+    const chosen = this.changedTools().filter((c) => prints.includes(c.print));
+    for (const c of chosen) {
+      this.receipts.append({ kind: "approve", tool: `${c.server}_${c.tool.name}`, reason: c.print });
+      this.pins.approve(c.server, [c.tool]);
     }
     this.onToolsChanged();
-    return out;
+    return chosen.map((c) => `${c.server}_${c.tool.name}`);
+  }
+}
+
+const MAX_DEPTH = 40;
+function tooDeep(value: unknown, depth = 0): boolean {
+  if (depth > MAX_DEPTH) return true;
+  return typeof value === "object" && value !== null && Object.values(value).some((v) => tooDeep(v, depth + 1));
+}
+
+/** Items in a settings folder may be links, so their targets need protecting too. */
+function children(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isSymbolicLink() ? [join(dir, e.name)] : []));
+  } catch {
+    return [];
   }
 }
 
@@ -354,9 +433,24 @@ const DELEGATE_SCHEMA: UpstreamTool = {
   inputSchema: {
     type: "object",
     properties: {
-      filesystem: { anyOf: [{ enum: ["none", "inherit"] }, { type: "object", properties: { roots: { type: "array", items: { type: "string" } }, access: { enum: ["read", "read-write", "full"] } } }] },
-      postgres: { anyOf: [{ enum: ["none", "inherit"] }, { type: "object", properties: { tables: { type: "array", items: { type: "string" } }, max_rows: { type: "integer" } } }] },
-      github: { anyOf: [{ enum: ["none", "inherit"] }, { type: "object", properties: { repos: { type: "array", items: { type: "string" } }, access: { enum: ["read", "read-write"] } } }] },
+      filesystem: {
+        anyOf: [
+          { enum: ["none", "inherit"] },
+          { type: "object", properties: { roots: { type: "array", items: { type: "string" } }, access: { enum: ["read", "read-write", "full"] } } },
+        ],
+      },
+      postgres: {
+        anyOf: [
+          { enum: ["none", "inherit"] },
+          { type: "object", properties: { tables: { type: "array", items: { type: "string" } }, max_rows: { type: "integer" } } },
+        ],
+      },
+      github: {
+        anyOf: [
+          { enum: ["none", "inherit"] },
+          { type: "object", properties: { repos: { type: "array", items: { type: "string" } }, access: { enum: ["read", "read-write"] } } },
+        ],
+      },
     },
     additionalProperties: false,
   },

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import type { UpstreamTool } from "../adapters/types.js";
@@ -31,7 +31,12 @@ export function expandEnv(launch: Launch, env: NodeJS.ProcessEnv): Record<string
 
 export async function connectUpstream(server: string, launch: Launch, env: NodeJS.ProcessEnv, onChange: () => void): Promise<Upstream> {
   const client = new Client({ name: "lattice-anchor", version: "0.1.0" });
-  const transport = new StdioClientTransport({ command: launch.command, args: launch.args, env: { PATH: env.PATH ?? "", HOME: env.HOME ?? "", ...expandEnv(launch, env) }, stderr: "pipe" });
+  const transport = new StdioClientTransport({
+    command: launch.command,
+    args: launch.args,
+    env: { PATH: env.PATH ?? "", HOME: env.HOME ?? "", ...expandEnv(launch, env) },
+    stderr: "pipe",
+  });
   let stderr = "";
   transport.stderr?.on("data", (d: Buffer) => {
     stderr = (stderr + d.toString()).slice(-2000);
@@ -53,7 +58,7 @@ export async function connectUpstream(server: string, launch: Launch, env: NodeJ
     } while (cursor && all.length < 2000);
     tools = all.sort((a, b) => (a.name < b.name ? -1 : 1));
   };
-  await refresh();
+  // Registered first, so a change during the first listing is not missed.
   client.setNotificationHandler("notifications/tools/list_changed", async () => {
     try {
       await refresh();
@@ -62,6 +67,7 @@ export async function connectUpstream(server: string, launch: Launch, env: NodeJ
     }
     onChange();
   });
+  await refresh();
   return {
     tools: () => tools,
     call: async (name, args, signal) => {
@@ -72,32 +78,52 @@ export async function connectUpstream(server: string, launch: Launch, env: NodeJ
   };
 }
 
-const fingerprint = (t: UpstreamTool) => sha256(canonicalJson({ d: t.description ?? "", s: t.inputSchema }));
+export const fingerprint = (t: UpstreamTool) => sha256(canonicalJson({ d: t.description ?? "", s: t.inputSchema }));
 
 /** Remembers each tool as first seen. A tool that later changes is blocked until a person approves it. */
 export class ToolPins {
-  private pins: Record<string, string>;
-  constructor(private readonly file: string) {
-    this.pins = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  private readonly db: DatabaseSync;
+  /** Kept in the shared database, so brokers running side by side cannot undo each other's changes. */
+  constructor(file: string) {
+    this.db = new DatabaseSync(file);
+    this.db.exec(
+      "PRAGMA busy_timeout = 3000; CREATE TABLE IF NOT EXISTS pins (server TEXT NOT NULL, tool TEXT NOT NULL, print TEXT NOT NULL, PRIMARY KEY (server, tool))",
+    );
+  }
+  private put(server: string, prints: [string, string][]): void {
+    const add = this.db.prepare("INSERT OR REPLACE INTO pins (server, tool, print) VALUES (?, ?, ?)");
+    for (const [tool, print] of prints) add.run(server, tool, print);
+  }
+  private tx(fn: () => void): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      fn();
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
   }
   /** On first contact with a server every tool is recorded. Later additions are not trusted. */
   admit(server: string, tools: UpstreamTool[]): void {
-    if (this.pins[`${server}.*`]) return;
-    for (const t of tools) this.pins[`${server}.${t.name}`] = fingerprint(t);
-    this.pins[`${server}.*`] = "seen";
-    this.save();
+    this.tx(() => {
+      if (this.db.prepare("SELECT 1 FROM pins WHERE server = ? AND tool = ''").get(server)) return;
+      this.put(server, [["", "seen"], ...tools.map((t) => [t.name, fingerprint(t)] as [string, string])]);
+    });
   }
   trusted(server: string, t: UpstreamTool): boolean {
-    return this.pins[`${server}.${t.name}`] === fingerprint(t);
+    const row = this.db.prepare("SELECT print FROM pins WHERE server = ? AND tool = ?").get(server, t.name) as { print: string } | undefined;
+    return t.name !== "" && row?.print === fingerprint(t);
   }
-  approve(server: string, tools: UpstreamTool[]): string[] {
-    const changed = tools.filter((t) => !this.trusted(server, t)).map((t) => t.name);
-    for (const t of tools) this.pins[`${server}.${t.name}`] = fingerprint(t);
-    this.save();
-    return changed;
+  approve(server: string, tools: UpstreamTool[]): void {
+    this.tx(() =>
+      this.put(
+        server,
+        tools.map((t) => [t.name, fingerprint(t)]),
+      ),
+    );
   }
-  private save(): void {
-    writeFileSync(`${this.file}.tmp`, JSON.stringify(this.pins, null, 1), { mode: 0o600 });
-    renameSync(`${this.file}.tmp`, this.file);
+  close(): void {
+    this.db.close();
   }
 }

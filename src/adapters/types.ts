@@ -40,7 +40,10 @@ export const handleSchema = (what: string) => ({
 });
 
 export const badHandle = (param: string): Resolved =>
-  refuse("unknown_handle", `"${param}" is not one of your current handles. Handles end when a conversation is compacted or an agent stops. Call lattice_scope to get current ones.`);
+  refuse(
+    "unknown_handle",
+    `"${param}" is not one of your current handles. Handles end when a conversation is compacted or an agent stops. Call lattice_scope to get current ones.`,
+  );
 
 /** Rejects anything the visible schema does not name. */
 export function checkShape(schema: JsonSchema, args: Record<string, unknown>): Resolved | undefined {

@@ -3,11 +3,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { localhostHostValidation, localhostOriginValidation, toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, Server } from "@modelcontextprotocol/server";
-import { ClaudeHooks, type HookInput } from "../host-claude/hooks.js";
-import { PolicyError, realDir } from "../policy/policy.js";
 import { filesystemScope } from "../adapters/filesystem.js";
 import { githubScope, REPO } from "../adapters/github.js";
 import { postgresScope, TABLE } from "../adapters/postgres.js";
+import { ClaudeHooks, type HookInput } from "../host-claude/hooks.js";
+import { PolicyError, realDir } from "../policy/policy.js";
 import { joinForHumanGrant, sha256 } from "../scope/ops.js";
 import type { Broker, Principal } from "./broker.js";
 
@@ -28,11 +28,23 @@ const secret = () => randomBytes(32).toString("base64url");
 const same = (a: string, b: string) => timingSafeEqual(Buffer.from(sha256(a), "hex"), Buffer.from(sha256(b), "hex"));
 
 export function mcpServer(principal: Principal, broker: Pick<Broker, "listTools" | "callTool">): Server {
-  const server = new Server({ name: "lattice", version: "0.1.0" }, { capabilities: { tools: { listChanged: true } }, instructions: "Governed files, databases and repositories. Call lattice_scope first to see your permissions and handles." });
+  const server = new Server(
+    { name: "lattice", version: "0.1.0" },
+    {
+      capabilities: { tools: { listChanged: true } },
+      instructions: "Governed files, databases and repositories. Call lattice_scope first to see your permissions and handles.",
+    },
+  );
   server.setRequestHandler("tools/list", async () => ({ tools: broker.listTools(principal) as never[], ttlMs: 0, cacheScope: "private" as const }));
   server.setRequestHandler("tools/call", async (req, ctx) => {
     const meta = (ctx.mcpReq._meta ?? {}) as Record<string, unknown>;
-    return (await broker.callTool(principal, req.params.name, (req.params.arguments ?? {}) as Record<string, unknown>, meta["claudecode/toolUseId"], ctx.mcpReq.signal)) as never;
+    return (await broker.callTool(
+      principal,
+      req.params.name,
+      (req.params.arguments ?? {}) as Record<string, unknown>,
+      meta["claudecode/toolUseId"],
+      ctx.mcpReq.signal,
+    )) as never;
   });
   return server;
 }
@@ -78,6 +90,7 @@ export async function serve(broker: Broker, port = 0): Promise<Running> {
         const session = credentials.get(sha256(token));
         if (!session && !same(token, secrets.mcp)) return json(res, 401, { error: "unauthorized" });
         (req as IncomingMessage & { auth?: unknown }).auth = { token: "", clientId: "lattice", scopes: [], extra: session ? { session } : {} };
+        if (!session) broker.onHostConnected();
         return void (await mcp(req as never, res as never));
       }
       if (req.method !== "POST") return json(res, 405, { error: "method not allowed" });
@@ -106,7 +119,17 @@ export async function serve(broker: Broker, port = 0): Promise<Running> {
           shell: broker.policy.file.shell,
           problems: broker.problems,
           log: broker.receipts.file,
-          agents: broker.epochs.listActive().map((e) => ({ session: e.session, agent: e.agent, type: e.agentType, parents: e.parents, epoch: e.id, tools: Object.keys(e.scope.tools), resources: broker.epochs.handles(e).map((h) => h.value), expires: e.expires, temporaryUntil: e.tempExpires })),
+          agents: broker.epochs.listActive().map((e) => ({
+            session: e.session,
+            agent: e.agent,
+            type: e.agentType,
+            parents: e.parents,
+            epoch: e.id,
+            tools: Object.keys(e.scope.tools),
+            resources: broker.epochs.handles(e).map((h) => h.value),
+            expires: e.expires,
+            temporaryUntil: e.tempExpires,
+          })),
         };
       case "credential": {
         const type = String(body.agent ?? "");
@@ -130,15 +153,20 @@ export async function serve(broker: Broker, port = 0): Promise<Running> {
         const minutes = Number(body.minutes ?? 30);
         if (!(minutes > 0 && minutes <= 1440)) throw new PolicyError("minutes must be between 1 and 1440.");
         let scope = filesystemScope(roots);
-        scope = joinForHumanGrant(scope, postgresScope(tables, broker.policy.file.session.postgres === "none" ? 100 : broker.policy.file.session.postgres.max_rows));
+        scope = joinForHumanGrant(
+          scope,
+          postgresScope(tables, broker.policy.file.session.postgres === "none" ? 100 : broker.policy.file.session.postgres.max_rows),
+        );
         scope = joinForHumanGrant(scope, githubScope(repos, "read"));
         if (!Object.keys(scope.tools).length) throw new PolicyError("Nothing to grant.");
         const e = await broker.grant(body.session as string | undefined, { roots }, scope, minutes * 60_000);
         if (!e) throw new PolicyError("There is no active session to grant this to.");
         return { session: e.session, until: e.tempExpires };
       }
+      case "changed-tools":
+        return { tools: broker.changedTools() };
       case "approve-tools":
-        return broker.approveTools();
+        return { approved: broker.approveTools(Array.isArray(body.prints) ? body.prints.map(String) : []) };
       default:
         throw new PolicyError("Unknown action.");
     }

@@ -9,7 +9,10 @@ const yes = (c: ToolCall, s: Scope) => authorize(c, s).allow;
 
 describe("scope narrowing", () => {
   it("meet permits exactly what every input permits", async () => {
-    await fc.assert(fc.property(scope, scope, call, (a, b, c) => yes(c, meet(a, b)) === (yes(c, a) && yes(c, b))), { numRuns: 30_000 });
+    await fc.assert(
+      fc.property(scope, scope, call, (a, b, c) => yes(c, meet(a, b)) === (yes(c, a) && yes(c, b))),
+      { numRuns: 30_000 },
+    );
   });
   it("a chain of children never regains anything", async () => {
     await fc.assert(
@@ -26,14 +29,25 @@ describe("scope narrowing", () => {
     );
   });
   it("isSubset is never wrongly true", async () => {
-    await fc.assert(fc.property(scope, scope, call, (a, b, c) => !isSubset(a, b) || !yes(c, a) || yes(c, b)), { numRuns: 30_000 });
+    await fc.assert(
+      fc.property(scope, scope, call, (a, b, c) => !isSubset(a, b) || !yes(c, a) || yes(c, b)),
+      { numRuns: 30_000 },
+    );
   });
   it("normalising keeps meaning and hashes are order-independent", async () => {
-    await fc.assert(fc.property(scope, call, (s, c) => yes(c, s) === yes(c, normalize(s))), { numRuns: 10_000 });
-    await fc.assert(fc.property(scope, scope, (a, b) => scopeHash(meet(a, b)) === scopeHash(meet(b, a))), { numRuns: 5_000 });
+    await fc.assert(
+      fc.property(scope, call, (s, c) => yes(c, s) === yes(c, normalize(s))),
+      { numRuns: 10_000 },
+    );
+    await fc.assert(
+      fc.property(scope, scope, (a, b) => scopeHash(meet(a, b)) === scopeHash(meet(b, a))),
+      { numRuns: 5_000 },
+    );
   });
   it("a human grant permits exactly the union", async () => {
-    await fc.assert(fc.property(scope, scope, call, (a, b, c) => yes(c, joinForHumanGrant(a, b)) === (yes(c, a) || yes(c, b))), { numRuns: 10_000 });
+    await fc.assert(
+      fc.property(scope, scope, call, (a, b, c) => yes(c, joinForHumanGrant(a, b)) === (yes(c, a) || yes(c, b))),
+      { numRuns: 10_000 },
+    );
   });
 });
-

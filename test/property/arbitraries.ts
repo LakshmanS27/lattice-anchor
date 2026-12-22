@@ -7,7 +7,9 @@ const scalar = fc.oneof(fc.constantFrom("x", "y", "1", "true", '");allow if true
 const constraint: fc.Arbitrary<Constraint> = fc.oneof(
   fc.array(path, { minLength: 1, maxLength: 3 }).map((dirs) => ({ kind: "within" as const, dirs })),
   fc.array(scalar, { minLength: 1, maxLength: 3 }).map((values) => ({ kind: "oneOf" as const, values })),
-  fc.tuple(fc.integer({ min: 0, max: 6 }), fc.integer({ min: 0, max: 6 })).map(([a, b]) => ({ kind: "range" as const, min: Math.min(a, b), max: Math.max(a, b) })),
+  fc
+    .tuple(fc.integer({ min: 0, max: 6 }), fc.integer({ min: 0, max: 6 }))
+    .map(([a, b]) => ({ kind: "range" as const, min: Math.min(a, b), max: Math.max(a, b) })),
   fc.constant({ kind: "hidden" as const }),
 );
 const params = fc.dictionary(fc.constantFrom("p", "q"), constraint) as fc.Arbitrary<Params>;

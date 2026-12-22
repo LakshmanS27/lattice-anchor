@@ -30,14 +30,19 @@ export function project(policy = POLICY, files: Record<string, string> = {}) {
 
 type Connect = (server: string, launch: Launch, onChange: () => void) => Promise<Upstream>;
 
-export async function rig(o: { policy?: string; files?: Record<string, string>; connect?: Connect; at?: { root: string; state: string }; env?: NodeJS.ProcessEnv } = {}) {
+export async function rig(
+  o: { policy?: string; files?: Record<string, string>; connect?: Connect; at?: { root: string; state: string }; env?: NodeJS.ProcessEnv } = {},
+) {
   const { root, state } = o.at ?? project(o.policy, o.files);
   let clock = Date.now();
   const broker = await Broker.open({ policy: loadPolicy(join(root, "lattice.yaml")), stateDir: state, connect: o.connect, now: () => clock, env: o.env });
   const hooks = new ClaudeHooks(broker);
   let n = 0;
   const S = "s1";
-  const send = (e: Partial<HookInput> & { hook_event_name: string }) => hooks.handle({ session_id: S, cwd: root, ...e }) as { hookSpecificOutput?: { additionalContext?: string; permissionDecision?: string; permissionDecisionReason?: string } };
+  const send = (e: Partial<HookInput> & { hook_event_name: string }) =>
+    hooks.handle({ session_id: S, cwd: root, ...e }) as {
+      hookSpecificOutput?: { additionalContext?: string; permissionDecision?: string; permissionDecisionReason?: string };
+    };
   const id = () => `toolu_${++n}_${root.slice(-6)}`;
   const as = (agent?: string) => ({ ...(agent ? { agent_id: agent } : {}) });
   const pre = (tool: string, input: Record<string, unknown>, agent?: string, toolUseId = id()) => {
@@ -61,10 +66,25 @@ export async function rig(o: { policy?: string; files?: Record<string, string>; 
     return p;
   };
   return {
-    root, state, broker, hooks, send, pre, call, handles, spawn, id,
+    root,
+    state,
+    broker,
+    hooks,
+    send,
+    pre,
+    call,
+    handles,
+    spawn,
+    id,
     start: (source = "startup", session = S) => send({ hook_event_name: "SessionStart", source, session_id: session }),
-    advance: (ms: number) => { clock += ms; },
-    receipts: () => readFileSync(broker.receipts.file, "utf8").trim().split("\n").map((l) => JSON.parse(l)),
+    advance: (ms: number) => {
+      clock += ms;
+    },
+    receipts: () =>
+      readFileSync(broker.receipts.file, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l)),
     rawLog: () => readFileSync(broker.receipts.file, "utf8"),
   };
 }

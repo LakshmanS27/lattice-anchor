@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { sha256 } from "../scope/ops.js";
+import { stateBase } from "../state.js";
 
 export const POLICY_FILE = "lattice.yaml";
 
@@ -14,8 +14,7 @@ export function findPolicy(from = process.cwd()): string | undefined {
 }
 
 export function stateDirFor(projectRoot: string): string {
-  const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-  const dir = join(base, "lattice-anchor", sha256(projectRoot).slice(0, 16));
+  const dir = join(stateBase(), sha256(projectRoot).slice(0, 16));
   mkdirSync(join(dir, "brokers"), { recursive: true, mode: 0o700 });
   return dir;
 }
@@ -24,19 +23,21 @@ export interface BrokerInfo {
   pid: number;
   url: string;
   admin: string;
+  /** When the process started, because process IDs are reused. */
+  started?: string;
 }
-const alive = (pid: number) => {
+/** Start time of a process, or undefined if it is not running. */
+function startTime(pid: number): string | undefined {
   try {
-    process.kill(pid, 0);
-    return true;
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.split(" ")[19];
   } catch {
-    return false;
+    return undefined;
   }
-};
+}
 
 export function announce(stateDir: string, info: BrokerInfo): () => void {
   const file = join(stateDir, "brokers", `${info.pid}.json`);
-  writeFileSync(file, JSON.stringify(info), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ ...info, started: startTime(info.pid) }), { mode: 0o600 });
   return () => rmSync(file, { force: true });
 }
 
@@ -45,7 +46,7 @@ export function runningBrokers(stateDir: string): BrokerInfo[] {
     const file = join(stateDir, "brokers", f);
     try {
       const info: BrokerInfo = JSON.parse(readFileSync(file, "utf8"));
-      if (alive(info.pid)) return [info];
+      if (info.started !== undefined && startTime(info.pid) === info.started) return [info];
     } catch {
       /* unreadable: treat as gone */
     }

@@ -20,8 +20,7 @@ export function satisfies(value: unknown, c: Constraint): boolean {
 }
 
 /** Own properties only, so a tool called "constructor" is just an unknown tool. */
-export const alternativesFor = (scope: Scope, tool: string): Params[] =>
-  Object.hasOwn(scope.tools, tool) ? (scope.tools[tool] ?? []) : [];
+export const alternativesFor = (scope: Scope, tool: string): Params[] => (Object.hasOwn(scope.tools, tool) ? (scope.tools[tool] ?? []) : []);
 
 export function authorize(call: ToolCall, scope: Scope): Decision {
   const alternatives = alternativesFor(scope, call.tool);
@@ -145,8 +144,7 @@ export function joinForHumanGrant(a: Scope, b: Scope): Scope {
 }
 
 export function without(scope: Scope, patterns: string[]): Scope {
-  const drop = (tool: string) =>
-    patterns.some((p) => (p.endsWith("*") ? tool.startsWith(p.slice(0, -1)) : p === tool));
+  const drop = (tool: string) => patterns.some((p) => (p.endsWith("*") ? tool.startsWith(p.slice(0, -1)) : p === tool));
   return normalize({ tools: Object.fromEntries(Object.entries(scope.tools).filter(([t]) => !drop(t))) });
 }
 
