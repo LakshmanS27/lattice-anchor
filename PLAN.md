@@ -1,6 +1,17 @@
 # lattice-anchor: V1 spec and implementation plan
 
-Status: **awaiting approval**. Nothing has been built or installed. Researched 2026-12-22.
+Status: **approved and built as 0.1.0** on 2026-12-22. The text below is the approved plan. Where the build differs, this list is right:
+
+- **Platform:** Linux and WSL only, by the owner's request. Native Windows is not supported, so Windows path rules (short names, junctions, alternate streams) were not built.
+- **Identity:** Claude Code sends the same tool-use ID to the hook and to the MCP server, so calls are matched exactly. Argument matching is only the fallback.
+- **`hidden`:** combining `hidden` with any other limit on the same parameter gives nothing, not "hidden wins". The latter could permit a call that one side refused.
+- **`lattice run`:** settings are passed to Claude Code on the command line. No Claude settings file is edited, so `init` only creates `lattice.yaml`.
+- **Dedicated connection per subagent:** not built. Subagents see the main agent's tool list, and each call is checked against their own scope. Other MCP hosts get one credential per agent through `lattice stdio`.
+- **`on_compact.revoke_handles`:** removed. Handles always end at compaction.
+- **Postgres server:** `@yawlabs/postgres-mcp` 0.17.2. The first choice, `postgres-mcp` 0.3.0, could not be installed because a package it needs is no longer available.
+- **Not done:** the usability test with a real model (M0), a live call to GitHub (M4), the recorded demo (M5), and showing it to five target users.
+
+Results are in [docs/m0-findings.md](docs/m0-findings.md) and [docs/threat-model.md](docs/threat-model.md).
 
 ## 1. Summary
 

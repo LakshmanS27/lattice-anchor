@@ -1,0 +1,13 @@
+# Uses $DATABASE_URL. Give it a role that can only read these tables.
+version: 1
+session:
+  ttl: 4h
+  filesystem:
+    roots:
+      src: { path: ./src, access: read-write }
+  postgres: { tables: [public.orders, public.items], max_rows: 100 }
+agents:
+  analyst: { postgres: { tables: [public.orders], max_rows: 20 } }
+  "*": { filesystem: { access: read } }
+on_compact:
+  drop: ["postgres.*"] # database access must be granted again after compaction

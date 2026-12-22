@@ -1,0 +1,18 @@
+# Any other MCP server. Tools and arguments not listed here are limited or refused as shown.
+version: 1
+session:
+  custom:
+    tickets:
+      tools:
+        get_ticket: allow
+        search_tickets:
+          project: { fixed: WEB }
+          limit: { min: 1, max: 50 }
+          include_private: hidden
+servers:
+  tickets:
+    command: npx
+    args: ["-y", "example-tickets-mcp@1.2.3"]
+    env: { TICKETS_TOKEN: $TICKETS_TOKEN } # read by lattice, never passed to the agent
+agents:
+  "*": { custom: { tickets: { tools: { get_ticket: allow } } } }

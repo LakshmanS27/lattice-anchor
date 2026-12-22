@@ -1,0 +1,10 @@
+# Agents may edit src/ and read docs/. Reviewers may only read.
+version: 1
+session:
+  filesystem:
+    roots:
+      src: { path: ./src, access: read-write }
+      docs: { path: ./docs, access: read }
+agents:
+  reviewer: { filesystem: { access: read } }
+  "*": { filesystem: { roots: [docs] } }

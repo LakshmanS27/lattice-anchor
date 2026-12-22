@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parsePolicy } from "../../src/policy/policy.js";
 
@@ -32,5 +33,12 @@ describe("policy file", () => {
       agents: {},
       session: { filesystem: "none", postgres: "none", github: "none" },
     });
+  });
+});
+
+describe("example policies", () => {
+  it.each(["files-only", "files-and-database", "custom-server"])("%s.yaml is valid", (n) => {
+    const file = `examples/${n}.yaml`;
+    expect(() => parsePolicy(readFileSync(file, "utf8"), file)).not.toThrow();
   });
 });
