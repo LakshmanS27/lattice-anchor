@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync } from "node:fs";
+import { type Dirent, mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { FilesystemAdapter, ProtectedPaths } from "../adapters/filesystem.js";
 import { GenericAdapter } from "../adapters/generic.js";
 import { GithubAdapter } from "../adapters/github.js";
@@ -88,6 +88,8 @@ export class Broker {
   ) {
     this.clock = o.now ?? steadyClock();
     const home = homedir();
+    const custom = (o.env ?? process.env).CLAUDE_CONFIG_DIR;
+    const configDirs = custom ? [resolve(custom)] : [];
     this.fs = new FilesystemAdapter(
       new ProtectedPaths(
         [
@@ -97,8 +99,8 @@ export class Broker {
           join(policy.projectRoot, ".git"),
           join(home, ".claude"),
           join(home, ".claude.json"),
-          ...children(join(policy.projectRoot, ".claude")),
-          ...children(join(home, ".claude")),
+          ...configDirs.flatMap((d) => [d, join(d, ".claude.json")]),
+          ...[join(policy.projectRoot, ".claude"), join(policy.projectRoot, ".git", "hooks"), join(home, ".claude"), ...configDirs].flatMap(linksIn),
         ],
         [o.stateDir, stateBase()],
       ),
@@ -306,7 +308,7 @@ export class Broker {
       else {
         const up = this.upstreams.get(d.upstream.server);
         if (!up) throw new Error("not connected");
-        result = await up.call(d.upstream.name, d.upstream.args, signal);
+        result = shorten(await up.call(d.upstream.name, d.upstream.args, signal));
       }
     } catch {
       result = { isError: true, content: [{ type: "text", text: "The tool's server failed or did not answer." }] };
@@ -410,13 +412,49 @@ function tooDeep(value: unknown, depth = 0): boolean {
   return typeof value === "object" && value !== null && Object.values(value).some((v) => tooDeep(v, depth + 1));
 }
 
-/** Items in a settings folder may be links, so their targets need protecting too. */
-function children(dir: string): string[] {
-  try {
-    return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isSymbolicLink() ? [join(dir, e.name)] : []));
-  } catch {
-    return [];
+const MAX_LINK_SCAN = 20_000;
+/** History and caches: large, and nothing in them is run. */
+const NO_SCAN = new Set(["projects", "todos", "shell-snapshots", "file-history", "statsig", "debug"]);
+/** Settings, skills and hooks may be links. Their targets need protecting too, or they could be changed from the other end. */
+function linksIn(top: string): string[] {
+  const links: string[] = [];
+  const queue = [top];
+  let seen = 0;
+  for (let dir = queue.pop(); dir !== undefined; dir = queue.pop()) {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (++seen > MAX_LINK_SCAN) throw new PolicyError(`${top} has too many files to check for links.`);
+      if (e.isSymbolicLink()) links.push(join(dir, e.name));
+      else if (e.isDirectory() && !(dir === top && NO_SCAN.has(e.name))) queue.push(join(dir, e.name));
+    }
   }
+  return links;
+}
+
+/** Claude Code saves longer results to a file that the agent may not open, so shorten them here. */
+const MAX_RESULT = 60_000;
+function shorten(result: UpstreamResult): UpstreamResult {
+  let left = MAX_RESULT;
+  let cut = false;
+  const content = result.content.map((c) => {
+    const part = c as { type?: string; text?: string };
+    if (part.type !== "text" || typeof part.text !== "string") return c;
+    const kept = part.text.slice(0, left);
+    cut ||= kept.length < part.text.length;
+    left -= kept.length;
+    return { ...part, text: kept };
+  });
+  if (!cut) return result;
+  content.push({
+    type: "text",
+    text: `[Shortened by lattice to ${MAX_RESULT} characters. Ask for less at a time, for example with "head" or "tail" when reading a file.]`,
+  });
+  return { content, isError: result.isError };
 }
 
 const text = (t: string): UpstreamResult => ({ content: [{ type: "text", text: t }] });

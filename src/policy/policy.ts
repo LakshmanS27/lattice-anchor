@@ -263,7 +263,8 @@ function launches(file: PolicyFile, dirs: string[]): Record<string, Launch> {
   return out;
 }
 
+/** The server cannot ask the person itself. The policy decides: only "access: full" folders allow deleting. */
 export function filesystemLaunch(dirs: string[]): Launch {
   const main = createRequire(import.meta.url).resolve("@modelcontextprotocol/server-filesystem/package.json");
-  return { command: process.execPath, args: [join(dirname(main), "dist/index.js"), ...dirs], env: {} };
+  return { command: process.execPath, args: [join(dirname(main), "dist/index.js"), "--allow-unconfirmed-delete", ...dirs], env: {} };
 }

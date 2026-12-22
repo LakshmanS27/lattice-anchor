@@ -36,7 +36,7 @@ const HARMLESS = new Set([
 /** Tools that reach another agent, and the argument naming it. Allowed only for the caller's own subagents. */
 const TO_AGENT: Record<string, string> = { SendMessage: "to", TaskOutput: "task_id", TaskStop: "task_id" };
 /** Other options can start separate processes, change folders or loosen permission prompts. */
-const AGENT_OPTIONS = new Set(["description", "prompt", "subagent_type", "run_in_background", "model"]);
+const AGENT_OPTIONS = new Set(["description", "prompt", "subagent_type", "run_in_background", "model", "effort"]);
 const SHELL = new Set(["Bash", "PowerShell", "Monitor", "BashOutput", "KillShell", "KillBash", "REPL", "Skill"]);
 const WEB = new Set(["WebFetch", "WebSearch"]);
 /** Built-in file tools and the equivalent governed tool. */
@@ -98,6 +98,10 @@ export class ClaudeHooks {
       }
       case "SubagentStop":
         if (h.agent_id) epochs.stopAgent(h.session_id, h.agent_id, "subagent stopped");
+        return {};
+      case "Stop":
+        // The main agent's turn is over, so its earlier requests have either started or been refused.
+        if (!h.agent_id) epochs.turnEnded(h.session_id, MAIN);
         return {};
       case "SessionEnd":
         epochs.endSession(h.session_id);
@@ -169,7 +173,7 @@ export class ClaudeHooks {
     if (given === undefined && !f.optional) return deny("invalid_arguments");
     const path = given ?? cwd;
     // The host may expand these in ways that differ from ours, so refuse rather than guess.
-    if (path !== path.trim() || path.split("/").includes("..") || path.startsWith("~") || path.includes("$"))
+    if (path !== path.trim() || path.split("/").includes("..") || path.startsWith("~") || /\$[A-Z_({]/.test(path))
       return deny("argument_out_of_scope", 'Use a plain path without "..", "~" or "$".');
     for (const p of f.patterns ?? []) {
       const pattern = args[p];
@@ -188,15 +192,28 @@ export class ClaudeHooks {
   }
 }
 
+/** True if a glob set such as [.a] or [--/] can match a dot. */
+function canBeDot(set: string): boolean {
+  const body = set.slice(1, -1);
+  if (/^[!^]/.test(body) || body.includes(".")) return true;
+  return [...body.matchAll(/(.)-(.)/gu)].some(([, from, to]) => (from as string) <= "." && "." <= (to as string));
+}
+
 /** Anything that could climb out of the search folder, however it is spelled. */
-export const unsafePattern = (p: string): boolean =>
-  p !== p.trimStart() ||
-  /[\\\0]/.test(p) || // escapes
-  /[@!+*?]\(/.test(p) || // extended globs
-  /\[[^\]]*\.[^\]]*\]/.test(p) || // a dot inside [...]
-  /[{,]\.*[,}]/.test(p) || // a choice that is empty or only dots
-  /(^|[/{,}])\.\.?([/{},]|$)/.test(p.replace(/^\.\//, "")) ||
-  /(^|[{,!])[/~]/.test(p);
+export function unsafePattern(p: string): boolean {
+  if (p !== p.trimStart() || /[\\\0]/.test(p)) return true; // padding, escapes
+  if (/(^|[!{,(|])[/~]/.test(p)) return true; // absolute, or from home
+  if (/[{,]\.*[,}]/.test(p)) return true; // a choice that is empty or only dots
+  if (/(^|[/{},(|)])\.\.?([/{},(|)]|$)/.test(p.replace(/^\.\//, ""))) return true; // a "." or ".." step
+  if (/\[[^\]]*\/[^\]]*\]/.test(p)) return true; // a set containing a slash
+  return p.split("/").some((step) => {
+    // Without ordinary text around them, sets and groups could spell "..".
+    const sets = step.match(/\[[^\]]*\]/g) ?? [];
+    const plain = step.replace(/\[[^\]]*\]/g, "").replace(/[@!+*?]\([^)]*\)/g, "");
+    const only = /^[.*?]*$/.test(plain);
+    return only && (/[@!+*?]\(/.test(step) || (sets.some(canBeDot) && step !== sets[0]));
+  });
+}
 
 const toHook = (v: Verdict): HookOutput =>
   v.allow

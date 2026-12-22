@@ -59,6 +59,16 @@ function hasLookalike(dir: string, name: string): boolean {
   return readdirSync(dir).some((entry) => fold(entry) === wanted);
 }
 
+/** Windows disks also answer to short names such as LATTIC~1.YAM, which are not listed in the folder. */
+function usesShortName(real: string): boolean {
+  let dir = "/";
+  for (const name of real.split("/").filter(Boolean)) {
+    if (/~\d/.test(name) && !readdirSync(dir).includes(name)) return true;
+    dir = join(dir, name);
+  }
+  return false;
+}
+
 /** Real location of a path that may not exist yet. Null if it cannot be decided safely. */
 export function canonicalPath(abs: string): string | null {
   if (abs.includes("\0")) return null;
@@ -66,7 +76,8 @@ export function canonicalPath(abs: string): string | null {
   let current = resolve(abs);
   for (;;) {
     try {
-      return join(realpathSync.native(current), ...rest);
+      const real = realpathSync.native(current);
+      return usesShortName(real) ? null : join(real, ...rest);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") return null;
     }

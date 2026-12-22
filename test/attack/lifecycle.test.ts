@@ -25,6 +25,22 @@ describe("a compaction that cannot be saved", () => {
     expect(write()).toBe(false);
     expect(r.handles().src).not.toBe(old);
   }, 30_000);
+  it("of one subagent does not lock the others", async () => {
+    r = await rig({ policy: DROP });
+    r.start();
+    r.spawn("writer", "kid");
+    const old = r.handles("kid").src;
+    const lock = new DatabaseSync(join(r.state, "state.db"));
+    lock.exec("BEGIN IMMEDIATE");
+    expect(() => r.send({ hook_event_name: "PostCompact", agent_id: "kid" })).toThrow();
+    lock.exec("ROLLBACK");
+    lock.close();
+    r.start("compact");
+    expect(r.handles("kid").src).not.toBe(old);
+    expect(write("kid")).toBe(false);
+    r.send({ hook_event_name: "SubagentStop", agent_id: "kid" });
+    expect(r.pre("Read", { file_path: join(r.root, "src/a.ts") }).allowed).toBe(true);
+  }, 30_000);
   it("stops everything if the log was the cause", async () => {
     r = await rig();
     r.start();
@@ -68,6 +84,16 @@ describe("returning sessions", () => {
     r.start("fork", "forked");
     expect(Object.keys(r.broker.epochs.active("forked", "main")?.scope.tools ?? {})).not.toContain("filesystem.write_file");
   });
+  it("a fork is not held back by older policies or other sessions' limits", async () => {
+    const at = project("version: 1\nsession: { filesystem: { roots: { docs: { path: ./docs, access: read } } } }\n");
+    r = await rig({ at });
+    r.start("startup", "old");
+    await r.broker.close();
+    writeFileSync(join(at.root, "lattice.yaml"), POLICY);
+    r = await rig({ at });
+    r.start("fork", "forked");
+    expect(r.broker.epochs.active("forked", "main")?.scope).toEqual(r.broker.policy.session);
+  });
   it("a resumed subagent follows the current policy", async () => {
     const at = project();
     r = await rig({ at });
@@ -110,6 +136,32 @@ describe("matching a subagent to the agent that started it", () => {
     await setup();
     start("x", "Writer");
     expect(write("x")).toBe(false);
+  });
+  it("stays narrow when some requests are dropped as old while another waits", async () => {
+    r = await rig();
+    r.start();
+    r.spawn("reviewer", "kid");
+    r.spawn("reviewer", "kid2");
+    ask("writer", "kid2");
+    ask("writer", "kid"); // waits at a prompt
+    ask("writer");
+    start("a", "writer");
+    r.send({ hook_event_name: "SubagentStop", agent_id: "kid2" });
+    r.advance(61_000);
+    start("b", "writer");
+    ask("writer");
+    start("c", "writer");
+    expect(write("c")).toBe(false);
+  });
+  it("forgets a request that was refused elsewhere, once the turn is over", async () => {
+    r = await rig();
+    r.start();
+    await r.call("lattice_delegate", { filesystem: { access: "read" } });
+    ask("writer"); // another hook blocks it, and nothing reports that
+    r.send({ hook_event_name: "Stop" });
+    r.advance(61_000);
+    r.spawn("writer", "x");
+    expect(write("x")).toBe(true);
   });
   it("recovers once a finished agent's unused request is old", async () => {
     await setup();

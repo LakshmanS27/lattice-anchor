@@ -122,16 +122,22 @@ async function supervise(b: Awaited<ReturnType<typeof startBroker>>, claude: str
   process.on("SIGINT", () => {});
   process.on("SIGTERM", () => child.kill("SIGTERM"));
   // Managed settings can switch hooks off. Built-in tools would then be unlimited, so stop.
-  let timer: NodeJS.Timeout | undefined;
+  const timers: NodeJS.Timeout[] = [];
+  const checkIn = (ms: number) =>
+    timers.push(
+      setTimeout(() => {
+        if (b.broker.hooksSeen) return;
+        process.stderr.write(
+          "\nlattice: Claude Code is not running lattice's hooks, so nothing would be limited. It was stopped. If you were still signing in or answering a first-run question, run it again. Otherwise check for managed settings that disable hooks.\n",
+        );
+        child.kill("SIGTERM");
+      }, ms),
+    );
+  const deadline = Number(process.env.LATTICE_HOOK_DEADLINE_MS) || HOOK_DEADLINE;
+  checkIn(deadline * 15); // it may wait for a sign-in or trust question first
   b.broker.onHostConnected = () => {
-    if (b.broker.hooksSeen) return;
-    timer ??= setTimeout(() => {
-      if (b.broker.hooksSeen) return;
-      process.stderr.write(
-        "\nlattice: Claude Code is not running lattice's hooks, so nothing would be limited. It was stopped. Check for managed settings that disable hooks.\n",
-      );
-      child.kill("SIGTERM");
-    }, Number(process.env.LATTICE_HOOK_DEADLINE_MS) || HOOK_DEADLINE);
+    b.broker.onHostConnected = () => {};
+    checkIn(deadline);
   };
   try {
     return await new Promise<number>((done) => {
@@ -139,7 +145,7 @@ async function supervise(b: Awaited<ReturnType<typeof startBroker>>, claude: str
       child.once("error", () => done(1));
     });
   } finally {
-    clearTimeout(timer);
+    for (const t of timers) clearTimeout(t);
   }
 }
 

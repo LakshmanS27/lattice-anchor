@@ -41,6 +41,9 @@ describe("GitHub", () => {
     const repo = r.handles()["octo/hello"];
     expect((await r.call("github_list_issues", { repo })).ok).toBe(true);
     expect(sent.at(-1)).toEqual({ name: "list_issues", args: { owner: "octo", repo: "hello" } });
+    expect((await r.call("github_create_or_update_file", { repo, path: "a/b.md", branch: "x/y", message: "see ../z", content: "import '../a'" })).ok).toBe(
+      true,
+    );
     const before = sent.length;
     for (const [tool, args] of [
       ["github_list_issues", { repo, owner: "evil" }],
@@ -49,6 +52,9 @@ describe("GitHub", () => {
       ["github_create_pull_request", { repo, title: "t", head: "evil:main", base: "main" }],
       ["github_search_code", { query: "repo:evil/x token" }],
       ["github_fork_repository", { repo }],
+      ["github_get_release_by_tag", { repo, tag: "../../../../victim/private/releases/tags/v1" }],
+      ["github_get_commit", { repo, sha: "..%2f..%2fvictim" }],
+      ["github_push_files", { repo, branch: "b", message: "m", files: [{ path: "../../x", content: "x" }] }],
     ] as const)
       expect((await r.call(tool, args)).ok, tool).toBe(false);
     expect(sent.length).toBe(before);

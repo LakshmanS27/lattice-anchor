@@ -22,6 +22,8 @@ export interface Epoch {
   commit: string;
   expires: number;
   tempExpires: number | null;
+  /** Tools taken away for good by compaction. */
+  dropped: string[];
 }
 interface Row {
   id: string;
@@ -35,6 +37,7 @@ interface Row {
   commit_hash: string;
   expires: number;
   temp_expires: number | null;
+  dropped: string;
 }
 interface PendingSpawn {
   session: string;
@@ -68,7 +71,8 @@ export class EpochManager {
   private readonly now: () => number;
   /** Compactions that have not been saved yet. Until they are, the agent's old permissions must not be used. */
   private readonly overdue = new Map<string, string[]>();
-  private compacting: string | undefined;
+  private readonly compacting = new Set<string>();
+  private afterCommit: (() => void)[] = [];
   /** The session this broker is serving. Other brokers may share the database. */
   currentSession: string | undefined;
 
@@ -80,7 +84,7 @@ export class EpochManager {
       CREATE TABLE IF NOT EXISTS epochs (
         id TEXT PRIMARY KEY, session TEXT NOT NULL, agent TEXT NOT NULL, agent_type TEXT, parents TEXT NOT NULL,
         scope TEXT NOT NULL, base TEXT NOT NULL, token TEXT NOT NULL, commit_hash TEXT NOT NULL,
-        expires INTEGER NOT NULL, temp_expires INTEGER, active INTEGER NOT NULL, ord INTEGER NOT NULL);
+        expires INTEGER NOT NULL, temp_expires INTEGER, dropped TEXT NOT NULL, active INTEGER NOT NULL, ord INTEGER NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS one_active ON epochs(session, agent) WHERE active = 1;
       CREATE INDEX IF NOT EXISTS by_agent ON epochs(session, agent, ord);
       CREATE TABLE IF NOT EXISTS handles (
@@ -99,10 +103,7 @@ export class EpochManager {
   active(session: string, agent: string): Epoch | undefined {
     const key = `${session}\0${agent}`;
     const drop = this.overdue.get(key);
-    if (drop && this.compacting !== key) {
-      if (this.depth > 0) throw new Error("an earlier compaction is not saved yet");
-      return this.compact(session, agent, drop);
-    }
+    if (drop && !this.compacting.has(key)) return this.compact(session, agent, drop);
     // A parent's expiry must reach its children even if only the child is busy.
     const link = this.db.prepare("SELECT parents FROM epochs WHERE session = ? AND agent = ? AND active = 1").get(session, agent) as
       | { parents: string }
@@ -177,7 +178,7 @@ export class EpochManager {
       let start = scope;
       const known = this.last(session, MAIN);
       if (known) start = meet(scope, known.base);
-      else if (source === "fork" || source === "resume") start = meet(scope, ...this.everyLastBase());
+      else if (source === "fork" || source === "resume") start = without(scope, this.everyDrop());
       this.revokeAll(session, "session restarted");
       this.currentSession = session;
       return this.create({
@@ -189,19 +190,16 @@ export class EpochManager {
         base: start,
         expires: this.now() + ttlMs,
         temp: null,
+        dropped: known?.dropped,
         reason: `session ${source}`,
       });
     });
   }
 
-  /** The host does not say which session a fork came from, so it gets only what all of them had. */
-  private everyLastBase(): Scope[] {
-    const rows = this.db
-      .prepare(
-        "SELECT DISTINCT base FROM epochs e WHERE agent = ? AND session NOT LIKE 'credential-%' AND ord = (SELECT MAX(ord) FROM epochs x WHERE x.session = e.session AND x.agent = e.agent)",
-      )
-      .all(MAIN) as { base: string }[];
-    return rows.map((r) => JSON.parse(r.base));
+  /** The host does not say which session a fork came from, so whatever compaction took from any of them stays gone. */
+  private everyDrop(): string[] {
+    const rows = this.db.prepare("SELECT DISTINCT dropped FROM epochs WHERE agent = ? AND dropped <> '[]'").all(MAIN) as { dropped: string }[];
+    return rows.flatMap((r) => JSON.parse(r.dropped));
   }
 
   /** An independent agent, identified by its own credential rather than by hooks. */
@@ -226,9 +224,14 @@ export class EpochManager {
     this.pending.push({ session: epoch.session, toolUseId, parent: epoch.agent, type, requested, created: this.now(), maybe: 0 });
   }
 
+  /** Requests that were refused elsewhere never report back. The end of the turn shows they are over. */
+  turnEnded(session: string, agent: string): void {
+    for (const p of this.pending) if (p.session === session && p.parent === agent) p.finished ??= this.now();
+  }
+
   spawnFinished(session: string, toolUseId: string): void {
     const p = this.pending.find((x) => x.session === session && x.toolUseId === toolUseId);
-    if (p) p.finished = this.now();
+    if (p) p.finished ??= this.now();
   }
 
   /**
@@ -260,7 +263,10 @@ export class EpochManager {
       for (let i = this.pending.length - 1; i >= 0; i--) {
         const p = this.pending[i] as PendingSpawn;
         if (p.finished === undefined && p.session === session && !this.active(session, p.parent)) p.finished = now;
-        if (p.finished !== undefined && now - p.finished > FINISHED_GRACE) this.pending.splice(i, 1);
+        if (p.finished === undefined || now - p.finished <= FINISHED_GRACE) continue;
+        this.pending.splice(i, 1);
+        // The counts below compare against a group that has just changed, so start them again.
+        for (const q of this.pending) if (q.session === p.session) q.maybe = 0;
       }
       // A start that matches no request gets nothing, and must not use up a request that belongs to another.
       const candidates = this.pending.filter((p) => p.session === session && p.type.trim().toLowerCase() === type.trim().toLowerCase());
@@ -306,20 +312,20 @@ export class EpochManager {
   compact(session: string, agent: string, drop: string[]): Epoch | undefined {
     const key = `${session}\0${agent}`;
     this.overdue.set(key, drop);
-    const outer = this.compacting;
-    this.compacting = key;
+    this.compacting.add(key);
     try {
-      const next = this.tx(() => {
+      return this.tx(() => {
+        // Only once it is really saved: an outer change may still be undone.
+        this.afterCommit.push(() => this.overdue.delete(key));
         const epoch = this.active(session, agent);
         if (!epoch) return undefined;
-        const out = this.advance(epoch, without(epoch.base, drop), "conversation compacted", { temp: null });
+        const dropped = [...new Set([...epoch.dropped, ...drop])];
+        const next = this.advance({ ...epoch, dropped }, without(epoch.base, drop), "conversation compacted", { temp: null });
         this.propagate(session, agent);
-        return out;
+        return next;
       });
-      this.overdue.delete(key);
-      return next;
     } finally {
-      this.compacting = outer;
+      this.compacting.delete(key);
     }
   }
 
@@ -340,6 +346,7 @@ export class EpochManager {
         base: epoch.base,
         expires: epoch.expires,
         temp: Math.min(until, epoch.tempExpires ?? until),
+        dropped: epoch.dropped,
         reason: "grant by user",
         kind: "grant",
       });
@@ -404,6 +411,7 @@ export class EpochManager {
     temp: number | null;
     reason: string;
     kind?: "grant";
+    dropped?: string[];
   }): Epoch {
     const scope = normalize(o.scope);
     const [parent] = o.from;
@@ -421,6 +429,7 @@ export class EpochManager {
         token,
         expires: o.expires,
         tempExpires: o.temp,
+        dropped: o.dropped ?? [],
       },
       parent?.commit ?? "",
       o.reason,
@@ -434,8 +443,8 @@ export class EpochManager {
     const epoch: Epoch = { ...e, id, commit };
     this.db
       .prepare(
-        `INSERT INTO epochs (id, session, agent, agent_type, parents, scope, base, token, commit_hash, expires, temp_expires, active, ord)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, (SELECT COALESCE(MAX(ord), 0) + 1 FROM epochs))`,
+        `INSERT INTO epochs (id, session, agent, agent_type, parents, scope, base, token, commit_hash, expires, temp_expires, dropped, active, ord)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, (SELECT COALESCE(MAX(ord), 0) + 1 FROM epochs))`,
       )
       .run(
         id,
@@ -449,6 +458,7 @@ export class EpochManager {
         commit,
         e.expires,
         e.tempExpires,
+        JSON.stringify(e.dropped),
       );
     const add = this.db.prepare("INSERT INTO handles (id, epoch, type, value) VALUES (?, ?, ?, ?)");
     for (const r of this.d.resources(epoch.scope)) add.run(`h_${randomBytes(16).toString("base64url")}`, id, r.type, r.value);
@@ -470,11 +480,13 @@ export class EpochManager {
     try {
       const out = fn();
       this.db.exec("COMMIT");
+      for (const done of this.afterCommit) done();
       return out;
     } catch (e) {
       this.db.exec("ROLLBACK");
       throw e;
     } finally {
+      this.afterCommit = [];
       this.depth--;
     }
   }
@@ -494,4 +506,5 @@ const fromRow = (r: Row): Epoch => ({
   commit: r.commit_hash,
   expires: Number(r.expires),
   tempExpires: r.temp_expires === null ? null : Number(r.temp_expires),
+  dropped: JSON.parse(r.dropped),
 });

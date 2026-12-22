@@ -28,7 +28,7 @@ lattice doctor    # checks the setup and lists what is not protected
 lattice run       # starts Claude Code with the policy enforced
 ```
 
-Options after `--` go to Claude Code: `lattice run -- --model opus`. Your Claude settings files are never edited. Starting `claude` directly skips lattice completely.
+Options after `--` go to Claude Code: `lattice run -- --model opus`. Your Claude settings files are never edited. If Claude Code asks you to sign in for the first time, do that within five minutes or run it again. Starting `claude` directly skips lattice completely.
 
 ## Policy
 
@@ -40,7 +40,7 @@ session:                    # the most anything in this project can ever have
   ttl: 8h
   filesystem:
     roots:
-      src:  { path: ./src, access: read-write }   # read | read-write | full (adds move and delete)
+      src:  { path: ./src, access: read-write }   # read | read-write | full (adds delete, without asking)
       docs: { path: ./docs, access: read }
   postgres: { tables: [public.orders], max_rows: 100 }
 agents:                     # further limits by subagent type
@@ -101,7 +101,7 @@ Details are in the [threat model](docs/threat-model.md).
 
 ## Speed
 
-On one WSL2 machine, 1,000 small file reads took 8.5 ms each through lattice (median) and 2.3 ms directly. At the 95th percentile lattice added about 12 ms, plus about 9 ms for the hook. Run `npm run bench` to measure yours.
+On one WSL2 machine, 1,000 small file reads took 8.4 ms each through lattice (median) and 2.4 ms directly. At the 95th percentile lattice added about 11 ms, plus about 9 ms for the hook. Run `npm run bench` to measure yours.
 
 ## Development
 

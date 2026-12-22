@@ -51,6 +51,20 @@ export function githubScope(repos: string[], access: "read" | "read-write"): Sco
 /** Arguments such as parent_owner and parent_repo can point at a different repository. */
 const otherRepo = (name: string) => /(^|_)(owner|repo|repository|organization|org)$/i.test(name);
 
+const FREE_TEXT = new Set(["body", "title", "message", "content", "commit_title", "commit_message", "description"]);
+/** Names, tags and paths may end up in a web address, where these could lead to another repository. */
+function unsafeName(value: unknown, key = ""): string | undefined {
+  if (FREE_TEXT.has(key)) return undefined;
+  if (typeof value === "string")
+    return value.split(/[\\/]/).some((s) => s === "." || s === "..") || /%2[ef]|%5c/i.test(value) || [...value].some((c) => c < " ") ? key : undefined;
+  if (typeof value !== "object" || value === null) return undefined;
+  for (const [k, v] of Object.entries(value)) {
+    const found = unsafeName(v, Array.isArray(value) ? key : k);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
 const eligible = (t: UpstreamTool) => {
   const p = t.inputSchema.properties ?? {};
   const r = t.inputSchema.required ?? [];
@@ -90,6 +104,8 @@ export class GithubAdapter implements Adapter {
     for (const k of ["head", "base"])
       if (typeof args[k] === "string" && (args[k] as string).includes(":"))
         return refuse("argument_out_of_scope", `"${k}" must be a branch in this repository.`);
+    const bad = unsafeName(args);
+    if (bad !== undefined) return refuse("argument_out_of_scope", `"${bad}" cannot contain "." or ".." as a path step, or encoded characters.`);
     const [owner, repo] = full.split("/");
     return {
       ok: true,

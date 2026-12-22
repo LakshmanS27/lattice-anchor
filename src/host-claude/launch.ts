@@ -47,6 +47,7 @@ export function hookSettings(url: string, cli: string): object {
       SubagentStart: any,
       SubagentStop: any,
       PostCompact: any,
+      Stop: [{ hooks: [{ ...http, onFailure: undefined }] }],
       SessionEnd: [{ hooks: [command] }],
     },
   };

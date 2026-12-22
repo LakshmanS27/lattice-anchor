@@ -71,6 +71,8 @@ describe("command line", () => {
     });
     expect(r.err).toContain("not running lattice's hooks");
     const seen = readFileSync(join(s.root, "seen.txt"), "utf8");
+    writeFileSync(fake, `#!/bin/sh\n[ "$1" = --version ] && echo 9.9.9 && exit\nexec sleep 20\n`);
+    expect(s.lattice(["run"], { LATTICE_CLAUDE: fake, LATTICE_HOOK_DEADLINE_MS: "50" }).err).toContain("not running lattice's hooks");
     expect(seen).toContain("PATH=");
     expect(seen).not.toMatch(/CLAUDE_CODE_S|s3cret/);
   });

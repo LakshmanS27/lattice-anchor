@@ -1,6 +1,6 @@
 import * as fc from "fast-check";
-import { describe, expect, it } from "vitest";
-import { authorize, isSubset, joinForHumanGrant, meet, normalize, scopeHash } from "../../src/scope/ops.js";
+import { describe, it } from "vitest";
+import { authorize, joinForHumanGrant } from "../../src/scope/ops.js";
 import type { Scope, ToolCall } from "../../src/scope/types.js";
 
 import { call, scope } from "./arbitraries.js";

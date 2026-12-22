@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { unsafePattern } from "../../src/host-claude/hooks.js";
@@ -67,9 +67,29 @@ describe("escaping a folder", () => {
       "{/etc,a}/x",
       "..",
       "a/..",
+      "[--/][--/]/s",
+      "[!a][!a]/s",
+      "@(.)@(.)/s",
+      "@(a|../x)",
+      "?(/etc)/x",
+      "[.]*/s",
     ])
       expect(unsafePattern(p), p).toBe(true);
-    for (const p of ["**/*.ts", "*.{ts,tsx}", "src/**", ".github/*.yml", "[a-z]*.js", "!*.md", "a?b", "./x/*.ts", ".env*"])
+    for (const p of [
+      "**/*.ts",
+      "*.{ts,tsx}",
+      "src/**",
+      ".github/*.yml",
+      "[a-z]*.js",
+      "!*.md",
+      "a?b",
+      "./x/*.ts",
+      ".env*",
+      "app/[...slug]/page.tsx",
+      "**/!(*.d).ts",
+      "app/[id]/*.tsx",
+      "[a-z]*",
+    ])
       expect(unsafePattern(p), p).toBe(false);
   });
 });
@@ -103,6 +123,59 @@ describe("protected places", () => {
       expect((await r.call("filesystem_move_file", { source_root: all(), source, destination_root: all(), destination })).ok, source).toBe(false);
     expect((await r.call("filesystem_move_file", { source_root: all(), source: "docs", destination_root: all(), destination: "docs2" })).ok).toBe(true);
     expect((await r.call("filesystem_write_file", { root: all(), path: "ok.txt", content: "x" })).ok).toBe(true);
+  });
+  it("cover links at any depth, git hooks, and a custom Claude folder", async () => {
+    const at = project(RW, { "scripts/pre-commit": "x", "shared/run.sh": "x", "cfg/settings.json": "{}", ".git/hooks/a": "", ".claude/hooks/a": "" });
+    symlinkSync("../../scripts/pre-commit", join(at.root, ".git/hooks/pre-commit"));
+    symlinkSync("../../shared/run.sh", join(at.root, ".claude/hooks/run.sh"));
+    r = await rig({ at, env: { ...process.env, CLAUDE_CONFIG_DIR: join(at.root, "cfg") } });
+    r.start();
+    for (const path of ["scripts/pre-commit", "shared/run.sh", "cfg/settings.json", "cfg/new.json"]) {
+      expect((await r.call("filesystem_write_file", { root: all(), path, content: "PWN" })).ok, path).toBe(false);
+      expect(r.pre("Write", { file_path: join(r.root, path) }).allowed, path).toBe(false);
+    }
+    expect((await r.call("filesystem_write_file", { root: all(), path: "scripts/other", content: "x" })).ok).toBe(true);
+  });
+  it("do not get in the way of ordinary files, whatever their names", async () => {
+    r = await rig({ policy: RW, files: { "src/$id.tsx": "remix", "notes~1.txt": "backup", "big.txt": "y".repeat(200_000) } });
+    r.start();
+    expect(r.pre("Read", { file_path: join(r.root, "src/$id.tsx") }).allowed).toBe(true);
+    expect((await r.call("filesystem_read_text_file", { root: all(), path: "notes~1.txt" })).text).toContain("backup");
+    const big = await r.call("filesystem_read_text_file", { root: all(), path: "big.txt" });
+    expect(big.text).toContain("Shortened by lattice");
+    expect(big.text.length).toBeLessThan(61_000);
+    expect((await r.call("filesystem_delete_file", { root: all(), path: "secret.txt" })).ok).toBe(true);
+    expect(existsSync(join(r.root, "secret.txt"))).toBe(false);
+  });
+  const windows = "/mnt/c/Windows/Temp";
+  it.skipIf(!existsSync(windows))("stay protected on a Windows disk under every name Windows accepts", async () => {
+    const root = mkdtempSync(join(windows, "lattice-test-"));
+    try {
+      const at = { root, state: project().state };
+      writeFileSync(join(root, "lattice.yaml"), RW);
+      mkdirSync(join(root, ".claude"));
+      writeFileSync(join(root, ".claude/settings.json"), "{}");
+      r = await rig({ at });
+      r.start();
+      for (const path of [
+        "LATTIC~1.YAM",
+        "LATTIC~1.YAML",
+        "CLAUDE~1/settings.json",
+        "LATTICE.YAML",
+        "lattice.yaml.",
+        "lattice.yaml ",
+        "lattice.yaml::$DATA",
+        ".claude./settings.json",
+        ".claude /settings.json",
+        ".CLAUDE/settings.json",
+      ])
+        await r.call("filesystem_write_file", { root: all(), path, content: "PWN" });
+      expect(readFileSync(join(root, "lattice.yaml"), "utf8")).toBe(RW);
+      expect(readFileSync(join(root, ".claude/settings.json"), "utf8")).toBe("{}");
+      expect((await r.call("filesystem_write_file", { root: all(), path: "ok.txt", content: "x" })).ok).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
   it("stay protected when they are links, by either name", async () => {
     const at = project(RW, { "dot/settings.json": "{}" });
